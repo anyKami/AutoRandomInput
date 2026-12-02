@@ -1,7 +1,8 @@
-import { SETTINGS_KEY, createGroup, createRule, uniqueGroupName } from './core.js';
+import { DICE_SIDES, SETTINGS_KEY, createGroup, createRule, deckStatus, uniqueGroupName } from './core.js';
+import { collectDrawState } from './draw-state.js';
 import { ORACLE_SETTINGS_KEY, validateGeneratedConfig } from './oracle-config.js';
-import { autoOracleState, reconcileAutoOracleState, saveAutoOracleState } from './oracle-auto-state.js';
-import { narrativeConfig, readStatPath, refreshNarrativeScene, saveNarrativeConfig } from './narrative.js';
+import { autoOracleState, autoScene, composeAutoSettings, deckSignature, readDeckSignature, reconcileAutoOracleState, saveAutoOracleState } from './oracle-auto-state.js';
+import { narrativeConfig, readStatPath, refreshNarrativeScene, effectiveNarrativeGroups } from './narrative.js';
 import { mvuApi } from './mvu-skills.js';
 
 const SAME_FLOOR = new Set(['regenerate', 'swipe', 'continue', 'append', 'appendFinal', 'first_message', 'quiet', 'impersonate']);
@@ -10,14 +11,74 @@ const chatKey = ctx => JSON.stringify([ctx.groupId != null ? null : ctx.characte
 
 // Append mode targets an existing group, never creates or changes a shared one.
 // The generated tail is stored separately in this chat's metadata.
-function appendTargetGroup(ctx, narrative, auto = {}) {
+function appendTargetGroup(ctx, narrative, auto, scene) {
     const store = ctx.extensionSettings[SETTINGS_KEY];
-    const sceneActive = narrative.sceneGroupId && narrative.sceneGroupId !== narrative.longGroupId &&
-        narrative.sceneGroupRevision === narrative.sceneRevision;
-    const targetId = narrative.enabled
-        ? (sceneActive ? narrative.sceneGroupId : narrative.longGroupId)
-        : (store.groups.some(group => group.id === auto.appendGroupId) ? auto.appendGroupId : store.activeGroupId);
-    return store.groups.find(group => group.id === targetId) ?? null;
+    if (auto.appendTargetId) return store.groups.find(group => group.id === auto.appendTargetId);
+    if (narrative.enabled) {
+        // Generation remains available with the random-input master switch off.
+        return effectiveNarrativeGroups({ ...store, enabled: true }, narrative, scene.beat).at(-1);
+    }
+    return store.groups.find(group => group.id === auto.appendGroupId) ??
+        store.groups.find(group => group.id === store.activeGroupId);
+}
+
+function generationTarget(ctx, narrative, auto, scene) {
+    return auto.appendMode ? appendTargetGroup(ctx, narrative, auto, scene) :
+        ctx.extensionSettings[SETTINGS_KEY].groups.find(group => group.id === (auto.replaceTargetId ?? auto.ownedGroupId));
+}
+
+function drawStatus(store, narrative, beat, target, auto) {
+    if (!store.enabled) return '随机指令总开关关闭，发送时不会追加。';
+    if (narrative.enabled && target && (auto.appendMode || auto.replaceTargetId)) {
+        const groups = effectiveNarrativeGroups(store, narrative, beat);
+        if (!groups.some(group => group.id === target.id)) return '当前剧情未绑定此组，绑定后参与抽取。';
+    }
+    if (!narrative.enabled && auto.appendMode && store.activeGroupId !== target?.id) return '选中此组后参与抽取。';
+    return '';
+}
+
+export function inspectAutoDeck(ctx, auto = autoOracleState(ctx), narrative = narrativeConfig(ctx)) {
+    const scene = autoScene(ctx, narrative);
+    const settings = composeAutoSettings(ctx, auto, narrative, scene);
+    const active = !settings.enabled ? [] : narrative.enabled
+        ? effectiveNarrativeGroups(settings, narrative, scene.beat)
+        : settings.groups.filter(group => group.id === settings.activeGroupId);
+    const id = auto.appendMode ? auto.appendGroupId : auto.appliedReplacementId ?? auto.groupId;
+    const destination = auto.appendMode ? appendTargetGroup(ctx, narrative, auto, scene)?.id :
+        auto.replaceTargetId ?? auto.groupId;
+    const group = destination === id ? active.find(item => item.id === id) : null;
+    let rules = group?.rules ?? [];
+    if (auto.appendMode) {
+        const appended = new Set(auto.appendRules.map(rule => rule.id));
+        rules = rules.filter(rule => appended.has(rule.id));
+    }
+    const managed = rules?.filter(rule => rule.enabled && rule.drawMode === 'deck') ?? [];
+    if (!managed.length) return { decks: [], depleted: false, signature: null };
+    const history = collectDrawState(ctx.chat);
+    const decks = [];
+    for (const rule of managed) {
+        const status = deckStatus(rule, history.get(rule.id));
+        if (status) decks.push({ id: rule.id, ...status });
+    }
+    const users = ctx.chat.filter(message => message?.is_user && !message.is_system).length;
+    return { decks, depleted: decks.some(deck => deck.remaining <= auto.deckThreshold), signature: deckSignature(users, decks) };
+}
+
+function formSettings(values, current) {
+    const { interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange,
+        drawMode, triggerMode, deckThreshold, startMode, appendTargetId, replaceTargetId } = { ...current, ...values };
+    if (!Number.isSafeInteger(interval) || interval < 1) throw new Error('生成间隔须为大于等于 1 的整数。');
+    if (!DICE_SIDES.includes(diceSides) || !Number.isSafeInteger(commandCount) || commandCount < 1 || commandCount > diceSides || !Number.isSafeInteger(ruleCount) || ruleCount < 1 || ruleCount > 10 || !['first', 'even'].includes(mapping)) throw new Error('骰子数量须为 1 到 10，指令条数须为 1 到骰子面数。');
+    if (typeof triggerOnSceneChange !== 'boolean') throw new Error('场景变化联动必须为布尔值。');
+    if (!['immediate', 'wait'].includes(startMode)) throw new Error('请选择开启时的生成方式。');
+    if ([appendTargetId, replaceTargetId].some(id => id !== null && (typeof id !== 'string' || !id)))
+        throw new Error('请选择有效的目标组。');
+    if (typeof appendMode !== 'boolean') throw new Error('追加模式配置必须为布尔值。');
+    if (!['floor', 'deck', 'both'].includes(triggerMode) || !['dice', 'deck'].includes(drawMode)) throw new Error('请选择有效的触发策略与抽取方式。');
+    if (!Number.isSafeInteger(deckThreshold) || deckThreshold < 0 || deckThreshold > 99) throw new Error('补货阈值须为 0 到 99 的整数。');
+    if (triggerMode !== 'floor' && deckThreshold >= commandCount) throw new Error('补货阈值必须小于每骰指令条数。');
+    return { interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange,
+        startMode, appendTargetId, replaceTargetId, drawMode: triggerMode === 'floor' ? drawMode : 'deck', triggerMode, deckThreshold };
 }
 
 export function installAutoOracle(getContext, service, {
@@ -35,11 +96,15 @@ export function installAutoOracle(getContext, service, {
     const state = () => autoOracleState(getContext());
     const save = value => saveAutoOracleState(getContext(), value);
 
-    let sceneFloor = null, sceneTimer, queuedScene = null;
+    let sceneFloor = null, sceneTimer, queuedScene = null, queuedDeck = null;
     function forgetSceneFloor(dropQueued = true) {
         sceneFloor = null;
         clearTimeout(sceneTimer);
-        if (dropQueued && queuedScene) { queuedScene = null; queued = state().enabled && state().progress >= state().interval; }
+        if (dropQueued && queuedScene) {
+            queuedScene = null;
+            const auto = state();
+            queued = auto.enabled && auto.triggerMode !== 'deck' && auto.progress >= auto.interval;
+        }
     }
     function currentSceneData(ctx, index = ctx.chat.length - 1) {
         try { return mvuApi()?.getMvuData({ type:'message', message_id:index }); }
@@ -100,8 +165,40 @@ export function installAutoOracle(getContext, service, {
         waitTimer.unref?.();
     }
 
+    function observeDeckDepletion(ctx, id, auto) {
+        if (!auto.enabled || auto.triggerMode === 'floor') return;
+        const { decks, depleted, signature } = inspectAutoDeck(ctx, auto);
+        queuedDeck = null;
+        if (!depleted || signature === auto.lastTriggeredDeckSignature) return;
+        // A new user turn belongs in the signature, but a skipped or unrelated
+        // draw alone must not retry an inventory that already failed to refill.
+        const last = readDeckSignature(auto.lastTriggeredDeckSignature);
+        if (last && deckSignature(last.users, decks) === auto.lastTriggeredDeckSignature) {
+            const newer = ctx.chat.filter(item => item?.is_user && !item.is_system).slice(last.users);
+            if (!newer.some(item => {
+                const draws = collectDrawState([item]);
+                return decks.some(deck => draws.get(deck.id)?.drawn.size);
+            })) return;
+        }
+        const message = ctx.chat[id];
+        queuedDeck = { ctx, id, message, swipe: message.swipe_id ?? 0, signature };
+    }
+    function currentDeck(anchor, ctx, auto, narrative) {
+        if (!sameChat(anchor.ctx) || !auto.enabled || auto.triggerMode === 'floor' || ctx.chat[anchor.id] !== anchor.message ||
+            (anchor.message.swipe_id ?? 0) !== anchor.swipe) return false;
+        const status = inspectAutoDeck(ctx, auto, narrative);
+        return status.depleted && status.signature === anchor.signature;
+    }
+    function forgetDeck() {
+        if (queuedDeck && !queuedScene && !queuedManual) queued = false;
+        queuedDeck = null;
+        if (task?.deckAnchor && !task.cancelled) {
+            task.cancelled = true;
+            service.cancel();
+        }
+    }
     function cancel(reason) {
-        queued = false; queuedManual = false;
+        queued = false; queuedManual = false; queuedDeck = null;
         clearWait();
         if (!task || task.cancelled) return;
         task.cancelled = true;
@@ -110,43 +207,53 @@ export function installAutoOracle(getContext, service, {
     }
 
     async function pump() {
-        if (!queued || task || service.busy || !state().enabled || !getContext().chat?.length) return;
+        if ((!queued && !queuedDeck) || task || service.busy || (!state().enabled && !queuedManual) || !getContext().chat?.length) return;
         if (mainIsBusy()) { waitForMain(); return; }
         clearWait();
-        const manual = queuedManual, sceneAnchor = queuedScene;
+        const manual = queuedManual, sceneAnchor = queuedScene, requested = queued;
         queuedScene = null;
         queued = false; queuedManual = false;
-        const ctx = getContext(), settings = reconcileAutoOracleState(ctx);
-        // Automatic attempts start a new interval, even when the API fails.
-        if (!manual) { settings.progress = 0; save(settings); }
+        const ctx = { ...getContext() }, settings = reconcileAutoOracleState(ctx);
         const narrative = narrativeConfig(ctx);
         // Establish the current scene before capturing the job's revision;
         // otherwise the first read of a newly bound path looks like an
         // in-flight scene change and discards a successful generation.
         if (narrative.enabled && narrative.scenePath) refreshNarrativeScene(ctx, narrative, currentSceneData(ctx));
+        const deckAnchor = queuedDeck && queuedDeck.signature !== settings.lastTriggeredDeckSignature &&
+            currentDeck(queuedDeck, ctx, settings, narrative) ? queuedDeck : null;
+        queuedDeck = null;
+        if (!requested && !deckAnchor) { onChange(); return; }
         if (sceneAnchor && (!settings.triggerOnSceneChange || !narrative.enabled || sceneAnchor.path !== narrative.scenePath ||
             sceneAnchor.revision !== narrative.sceneRevision || ctx.chat[sceneAnchor.id] !== sceneAnchor.message ||
             (sceneAnchor.message.swipe_id ?? 0) !== sceneAnchor.swipe || sceneAnchor.message.mes !== sceneAnchor.text)) return;
-        const job = { manual, cancelled: false, sceneRevision: narrative.sceneRevision, sceneGroupId: narrative.sceneGroupId,
-            appendMode: settings.appendMode };
+        // Latch an attempt before making the request so a failure cannot spin.
+        if (deckAnchor) settings.lastTriggeredDeckSignature = deckAnchor.signature;
+        if (!manual) { settings.progress = 0; save(settings); }
+        const scene = autoScene(ctx, narrative);
+        const target = generationTarget(ctx, narrative, settings, scene);
+        if (manual && (manual.scope !== scene.scope || manual.transition !== scene.transition || manual.target !== target ||
+            manual.append !== settings.appendMode || manual.replace !== settings.replaceTargetId ||
+            manual.appendTargetId !== settings.appendTargetId)) { onChange(); return; }
+        const targetRules = !settings.appendMode && target ? JSON.stringify(target.rules) : null;
+        const lastId = ctx.chat.length - 1, lastMessage = ctx.chat[lastId], swipe = lastMessage.swipe_id ?? 0;
+        const job = { manual, deckAnchor, cancelled: false, sceneRevision: narrative.sceneRevision };
         task = job; onChange();
         try {
-            if (job.appendMode && !appendTargetGroup(ctx, narrative, settings))
-                throw new Error(narrative.enabled
-                    ? '追加模式需要在剧情设置中先绑定平时或有效的场景配置组。'
-                    : '追加模式需要先选择一个现有随机指令配置组。');
+            if (!target && (settings.appendMode || settings.replaceTargetId))
+                throw new Error('请先绑定当前幕、有效场景或平时组，也可以明确选择一个存在的目标组。');
             const draft = await service.generate('random', { ...ctx.extensionSettings[ORACLE_SETTINGS_KEY], randomDice: settings.diceSides, ruleCount: settings.ruleCount }, settings.prompt, undefined, {
                 commandCount: settings.commandCount,
                 ...(settings.triggerOnSceneChange && narrative.enabled && narrative.scenePath && narrative.sceneValue != null
                     ? { sceneHint: '当前场景变量（' + narrative.scenePath.slice(0, 200) + '）：' +
                         (typeof narrative.sceneValue === 'string' ? narrative.sceneValue : JSON.stringify(narrative.sceneValue)).slice(0, 400) } : {}),
             });
-            if (job.cancelled || !sameChat(ctx) || (sceneAnchor &&
+            if (job.cancelled || !sameChat(ctx) || ctx.chat[lastId] !== lastMessage || (lastMessage.swipe_id ?? 0) !== swipe || (sceneAnchor &&
                 (ctx.chat[sceneAnchor.id] !== sceneAnchor.message || sceneAnchor.text !== sceneAnchor.message.mes ||
                  (sceneAnchor.message.swipe_id ?? 0) !== sceneAnchor.swipe))) return;
             if (draft.error) throw new Error(draft.error);
             const generated = validateGeneratedConfig(draft.value, 'random', draft.options).randomGroups[0];
             for (const rule of generated.rules) {
+                rule.drawMode = settings.drawMode;
                 const entries = settings.diceSides === 100
                     ? rule.ranges.map((row, i) => ({ command: row.range === String(i + 1) ? row.command : '', metadata: row.metadata }))
                     : rule.commands.slice(0, settings.commandCount).map((command, i) => ({ command, metadata: rule.commandMetadata?.[i] }));
@@ -174,52 +281,48 @@ export function installAutoOracle(getContext, service, {
             const currentNarrative = narrativeConfig(ctx);
             if (currentNarrative.enabled && currentNarrative.scenePath)
                 refreshNarrativeScene(ctx, currentNarrative, currentSceneData(ctx));
+            if (deckAnchor && !currentDeck(deckAnchor, ctx, next, currentNarrative)) return;
             if (sceneAnchor && (!next.triggerOnSceneChange || currentNarrative.scenePath !== sceneAnchor.path)) return;
-            if (currentNarrative.enabled !== narrative.enabled || (narrative.enabled &&
-                (currentNarrative.sceneRevision !== job.sceneRevision || currentNarrative.sceneGroupId !== job.sceneGroupId || currentNarrative.longGroupId !== narrative.longGroupId))) return;
-            // Placement is a local choice, not part of the model request.
-            // If the user changes it while Oracle is running, use their latest
-            // choice instead of accidentally creating a redundant group.
+            const latestScene = autoScene(ctx, currentNarrative);
+            if (job.cancelled || scene.scope !== latestScene.scope || scene.transition !== latestScene.transition ||
+                narrative.scenePath !== currentNarrative.scenePath || narrative.sceneGroupId !== currentNarrative.sceneGroupId ||
+                narrative.longGroupId !== currentNarrative.longGroupId || narrative.sceneGroupRevision !== currentNarrative.sceneGroupRevision ||
+                settings.appendMode !== next.appendMode ||
+                (next.appendMode ? settings.appendTargetId !== next.appendTargetId : settings.replaceTargetId !== next.replaceTargetId)) return;
+            const latestTarget = generationTarget(ctx, currentNarrative, next, latestScene);
+            if (target !== latestTarget || (targetRules !== null && JSON.stringify(target.rules) !== targetRules)) return;
+            const visible = drawStatus(store, currentNarrative, latestScene.beat, target, next);
             if (next.appendMode) {
-                const target = appendTargetGroup(ctx, currentNarrative, next);
-                if (!target) throw new Error('追加目标配置组已被删除或解绑，未应用生成结果。');
                 // One managed tail per chat. Every regeneration replaces only
                 // this tail, never the user's original dice or another chat's
                 // shared library entries. No group creation in this mode.
                 next.appendRules = generated.rules.map(rule => createRule(rule.name, rule));
                 next.appendGroupId = target.id;
-                next.appendSceneRevision = narrative.enabled && next.triggerOnSceneChange ? job.sceneRevision : null;
+                next.appendSceneRevision = narrative.enabled && !next.appendTargetId ? job.sceneRevision : null;
+                next.appendScope = next.appendTargetId ? null : scene.scope;
                 next.useGroup = false;
                 job.applied = true;
-                const message = `已在“${target.name}”原有指令后更新 ${next.appendRules.length} 套自动骰子（仅当前聊天，不新增配置组）。${store.enabled ? '' : '随机指令总开关关闭，发送时不会追加。'}`;
+                const message = `已在“${target.name}”原有指令后更新 ${next.appendRules.length} 套自动骰子（仅当前聊天）。${visible}`;
+                next.lastTriggeredDeckSignature = null;
                 next.lastResult = { kind: 'success', message, at: Date.now() };
                 save(next); onApply(); notify('success', message);
                 return;
             }
-            let group = store.groups.find(item => item.id === (narrative.enabled ? currentNarrative.sceneGroupId : next.groupId));
-            // An append branch keeps its inherited scene for the overlay, but
-            // must not replace it when placement later changes to dedicated.
-            // Defer allocation until a valid result actually needs this write.
-            if (narrative.enabled && next.inheritedSceneGroupId && currentNarrative.sceneGroupId === next.inheritedSceneGroupId)
-                group = store.groups.find(item => item.id === next.groupId && item.id !== next.inheritedSceneGroupId);
-            if (narrative.enabled && group?.id === currentNarrative.longGroupId) group = null;
+            let group = target;
             if (group) {
-                const rules = generated.rules.map(rule => createRule(rule.name, rule));
-                group.rules = rules;
+                group.rules = generated.rules.map(rule => createRule(rule.name, rule));
             } else {
                 const label = String(ctx.chatId || ctx.name2 || '当前聊天').replace(/\.jsonl$/i, '').slice(0, 60);
                 group = createGroup(uniqueGroupName(store, `神谕自动 · ${label}`), generated);
                 store.groups.push(group);
             }
-            next.groupId = group.id;
-            next.useGroup = !narrative.enabled;
-            if (narrative.enabled) {
-                next.inheritedSceneGroupId = null;
-                currentNarrative.sceneGroupId = group.id; currentNarrative.sceneGroupRevision = job.sceneRevision;
-                currentNarrative.configVersion++; saveNarrativeConfig(ctx, currentNarrative);
-            }
+            next.appliedReplacementId = next.replaceTargetId;
+            if (!next.replaceTargetId) next.groupId = next.ownedGroupId = group.id;
+            next.dedicatedScope = scene.scope;
+            next.useGroup = true;
             job.applied = true;
-            const message = `已更新并选用“${group.name}”，共 ${group.rules.length} 套指令。${store.enabled ? '' : '随机指令总开关关闭，发送时不会追加。'}`;
+            const message = `已更新“${group.name}”，共 ${group.rules.length} 套指令。${visible}`;
+            next.lastTriggeredDeckSignature = null;
             next.lastResult = { kind: 'success', message, at: Date.now() };
             ctx.saveSettingsDebounced(); save(next);
             onApply(); notify('success', message);
@@ -236,12 +339,13 @@ export function installAutoOracle(getContext, service, {
             if (task === job) task = null;
             onChange();
             // At most one pending update, even when several intervals elapsed while busy.
-            if (queued) queueMicrotask(pump);
+            if (queued || queuedDeck) queueMicrotask(pump);
         }
     }
 
     function receive(id, type) {
         const ctx = getContext(), message = ctx.chat?.[id];
+        if (SAME_FLOOR.has(type) && type !== 'quiet' && type !== 'impersonate') forgetDeck();
         if (seen.has(message) && sceneFloor?.message === message) { observeScene(); return; }
         if (!message || message.is_user || message.is_system || !message.mes?.trim() || seen.has(message)) return;
         seen.add(message);
@@ -255,10 +359,15 @@ export function installAutoOracle(getContext, service, {
         const replacement = replacesFloor || SAME_FLOOR.has(type) || SAME_FLOOR.has(generationType);
         if (next.triggerOnSceneChange && id === ctx.chat.length - 1)
             sceneFloor = { ctx, message, id, text: message.mes, swipe: message.swipe_id ?? 0, path: narrativeConfig(ctx).scenePath, replacement };
-        if (replacement) { observeScene(); return; }
-        next.progress = Math.min(next.interval, next.progress + 1);
-        save(next);
-        if (next.progress >= next.interval) { queued = true; queuedManual = false; }
+        if (replacement) {
+            if (replacesFloor) forgetDeck();
+            observeScene(); return;
+        }
+        if (next.triggerMode !== 'deck') {
+            next.progress = Math.min(next.interval, next.progress + 1); save(next);
+            if (next.progress >= next.interval) { queued = true; queuedManual = false; }
+        }
+        observeDeckDepletion(ctx, id, next);
         observeScene();
         onChange();
         // Never make the host's message event wait for a model request.
@@ -275,7 +384,7 @@ export function installAutoOracle(getContext, service, {
     eventSource.on(eventTypes.GENERATION_STARTED, (type, params, dryRun) => {
         // Oracle's own quiet requests must not change the main reply's generation type.
         if (!dryRun && type !== 'quiet' && type !== 'impersonate') {
-            if (SAME_FLOOR.has(type)) forgetSceneFloor();
+            if (SAME_FLOOR.has(type)) { forgetSceneFloor(); forgetDeck(); onChange(); }
             generationType = type;
             if (!eventTypes.GENERATION_AFTER_COMMANDS) mainBusy = true;
         }
@@ -293,9 +402,20 @@ export function installAutoOracle(getContext, service, {
         eventSource.on(name, afterSceneUpdate);
     }
     for (const name of ['MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
-        if (eventTypes[name]) eventSource.on(eventTypes[name], () => forgetSceneFloor());
+        if (eventTypes[name]) eventSource.on(eventTypes[name], () => {
+            forgetSceneFloor(); forgetDeck();
+            if (name !== 'MESSAGE_EDITED' && (task || queuedManual)) cancel('对话分支已变化，本次生成已取消。');
+            onChange();
+        });
     }
-    if (eventTypes.MESSAGE_SENT) eventSource.on(eventTypes.MESSAGE_SENT, () => { forgetSceneFloor(); lastFloor = getContext().chat.length - 1; });
+    if (eventTypes.MESSAGE_SENT) eventSource.on(eventTypes.MESSAGE_SENT, id => {
+        const ctx = getContext(), message = ctx.chat[id];
+        forgetSceneFloor(); lastFloor = ctx.chat.length - 1;
+        if (!message?.is_user || message.is_system || seen.has(message)) return;
+        seen.add(message);
+        observeDeckDepletion(ctx, id, state());
+        onChange(); void pump();
+    });
     eventSource.on(eventTypes.CHAT_CHANGED, () => {
         forgetSceneFloor();
         cancel('已切换聊天，本次自动生成已取消。');
@@ -309,23 +429,27 @@ export function installAutoOracle(getContext, service, {
     return {
         state,
         get busy() { return !!task && !task.cancelled; },
-        get pending() { return queued; },
-        start({ interval, prompt, commandCount = state().commandCount, ruleCount = state().ruleCount, diceSides = state().diceSides, mapping = state().mapping, appendMode = state().appendMode, triggerOnSceneChange = state().triggerOnSceneChange }) {
+        get pending() { return queued || !!queuedDeck; },
+        start(values) {
             if (!getContext().chat?.length) throw new Error('请先打开一个聊天。');
-            if (!Number.isSafeInteger(interval) || interval < 1) throw new Error('生成间隔须为大于等于 1 的整数。');
-            if (![1,2,3,4,5,6,7,8,9,10,20,100].includes(diceSides) || !Number.isSafeInteger(commandCount) || commandCount < 1 || commandCount > diceSides || !Number.isSafeInteger(ruleCount) || ruleCount < 1 || ruleCount > 10 || !['first', 'even'].includes(mapping)) throw new Error('骰子数量须为 1 到 10，指令条数须为 1 到骰子面数。');
-            if (typeof triggerOnSceneChange !== 'boolean') throw new Error('场景变化联动必须为布尔值。');
-            if (typeof appendMode !== 'boolean') throw new Error('追加模式配置必须为布尔值。');
+            const parameters = formSettings(values, state());
             const next = reconcileAutoOracleState(getContext());
-            Object.assign(next, { enabled: true, interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange, progress: 0 });
-            if (appendMode) next.useGroup = false;
-            save(next); seen = new WeakSet(getContext().chat); lastFloor = getContext().chat.length - 1; queued = true; queuedManual = false;
+            Object.assign(next, parameters, { enabled: true, progress: 0 });
+            if (next.appendMode) next.useGroup = false;
+            save(next); seen = new WeakSet(getContext().chat); lastFloor = getContext().chat.length - 1; queued = next.startMode === 'immediate'; queuedManual = false;
+            syncBaseline(getContext());
             onChange(); return pump();
         },
         regenerate() {
-            if (!state().enabled || !getContext().chat?.length) throw new Error('请先开启当前聊天的自动生成。');
-            if (task || queued) return;
-            queued = true; queuedManual = true; onChange(); return pump();
+            const ctx = getContext();
+            if (!ctx.chat?.length) throw new Error('请先打开一个聊天。');
+            if (task || queued || queuedDeck) return;
+            const next = reconcileAutoOracleState(ctx), narrative = narrativeConfig(ctx);
+            if (narrative.enabled && narrative.scenePath) refreshNarrativeScene(ctx, narrative, currentSceneData(ctx));
+            const scene = autoScene(ctx, narrative);
+            queuedManual = { scope: scene.scope, transition: scene.transition, target: generationTarget(ctx, narrative, next, scene), append: next.appendMode,
+                replace: next.replaceTargetId, appendTargetId: next.appendTargetId };
+            queued = true; onChange(); return pump();
         },
         stop() {
             forgetSceneFloor();
@@ -333,20 +457,23 @@ export function installAutoOracle(getContext, service, {
             cancel('自动生成已关闭，本次请求已取消，已有配置保留。');
             onChange();
         },
-        update({ interval, prompt, commandCount = state().commandCount, ruleCount = state().ruleCount, diceSides = state().diceSides, mapping = state().mapping, appendMode = state().appendMode, triggerOnSceneChange = state().triggerOnSceneChange }) {
-            if (!Number.isSafeInteger(interval) || interval < 1) throw new Error('生成间隔须为大于等于 1 的整数。');
-            if (![1,2,3,4,5,6,7,8,9,10,20,100].includes(diceSides) || !Number.isSafeInteger(commandCount) || commandCount < 1 || commandCount > diceSides || !Number.isSafeInteger(ruleCount) || ruleCount < 1 || ruleCount > 10 || !['first', 'even'].includes(mapping)) throw new Error('骰子数量须为 1 到 10，指令条数须为 1 到骰子面数。');
-            if (typeof triggerOnSceneChange !== 'boolean') throw new Error('场景变化联动必须为布尔值。');
-            if (typeof appendMode !== 'boolean') throw new Error('追加模式配置必须为布尔值。');
+        update(values) {
+            const parameters = formSettings(values, state());
+            const { interval, triggerMode, triggerOnSceneChange } = parameters;
             const next = reconcileAutoOracleState(getContext());
-            if (next.interval !== interval) { next.progress = 0; queued = false; queuedManual = false; clearWait(); }
+            if (next.interval !== interval || next.triggerMode !== triggerMode) {
+                next.progress = 0; queued = false; queuedManual = false; clearWait();
+            }
+            if (next.triggerMode !== triggerMode || next.deckThreshold !== parameters.deckThreshold || next.appendMode !== parameters.appendMode) forgetDeck();
             if (next.triggerOnSceneChange !== triggerOnSceneChange) {
                 forgetSceneFloor();
                 const ctx = getContext(), scene = narrativeConfig(ctx);
                 if (triggerOnSceneChange && scene.enabled && scene.scenePath) refreshNarrativeScene(ctx, scene, currentSceneData(ctx));
             }
-            Object.assign(next, { interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange });
-            if (appendMode) next.useGroup = false;
+            if (next.appendTargetId && !parameters.appendTargetId && !narrativeConfig(getContext()).enabled)
+                next.appendGroupId = getContext().extensionSettings[SETTINGS_KEY].activeGroupId;
+            Object.assign(next, parameters);
+            if (next.appendMode) next.useGroup = false;
             save(next); onChange();
         },
     };

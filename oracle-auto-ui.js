@@ -1,41 +1,79 @@
 import { SETTINGS_KEY } from './core.js';
+import { inspectAutoDeck } from './oracle-auto.js';
 
 export function mountAutoOracleUI(dialog, getContext, controller) {
     const $ = selector => dialog.querySelector(selector);
     const toggle = $('#ari-auto-oracle-enabled'), form = $('#ari-auto-oracle-form');
-    const confirmation = $('#ari-auto-oracle-confirm');
+    const startMode = $('#ari-auto-oracle-start-mode');
+    const appendTarget = $('#ari-auto-oracle-append-target'), replaceTarget = $('#ari-auto-oracle-replace-target');
     const interval = $('#ari-auto-oracle-interval'), prompt = $('#ari-auto-oracle-prompt');
     const commandCount = $('#ari-auto-oracle-command-count'), ruleCount = $('#ari-auto-oracle-rule-count');
     const diceSides = $('#ari-auto-oracle-dice-sides'), mapping = $('#ari-auto-oracle-mapping');
     const appendMode = $('#ari-auto-oracle-append');
     const scene = $('#ari-auto-oracle-scene');
-    let metadata, settingUp = false;
+    const triggerMode = $('#ari-auto-oracle-trigger-mode'), drawMode = $('#ari-auto-oracle-draw-mode');
+    const threshold = $('#ari-auto-oracle-deck-threshold');
+    let metadata, groupList;
+    function fillGroups(ctx, state) {
+        const groups = ctx.extensionSettings[SETTINGS_KEY].groups ?? [];
+        const key = JSON.stringify([groups.map(group => [group.id, group.name]), state.appendTargetId, state.replaceTargetId]);
+        if (groupList === key) return;
+        groupList = key;
+        const populate = (select, label, selected) => {
+            const options = [new Option(label, ''), ...groups.map(group => new Option(group.name, group.id))];
+            if (selected && !groups.some(group => group.id === selected)) options.push(new Option('原目标已删除，请重新选择', selected));
+            select.replaceChildren(...options);
+            select.value = selected ?? '';
+        };
+        populate(appendTarget, '跟随当前幕或场景（普通模式跟随选中组）', state.appendTargetId);
+        populate(replaceTarget, '当前聊天的专用自动组', state.replaceTargetId);
+    }
+    function triggerFields() {
+        const useDeck = triggerMode.value !== 'floor';
+        if (useDeck) drawMode.value = 'deck';
+        drawMode.disabled = useDeck;
+        threshold.disabled = !useDeck;
+        $('#ari-auto-oracle-deck-options').hidden = !useDeck;
+        interval.disabled = triggerMode.value === 'deck';
+        $('#ari-auto-oracle-floor-options').hidden = interval.disabled;
+    }
     function fill() {
         const state = controller.state();
         interval.value = state.interval; prompt.value = state.prompt; commandCount.value = state.commandCount; ruleCount.value = state.ruleCount; diceSides.value = state.diceSides; mapping.value = state.mapping; appendMode.checked = state.appendMode; scene.checked = state.triggerOnSceneChange;
+        startMode.value = state.startMode;
+        triggerMode.value = state.triggerMode; drawMode.value = state.drawMode; threshold.value = state.deckThreshold;
+        triggerFields();
     }
     function refresh() {
         const ctx = getContext(), state = controller.state();
         if (metadata !== ctx.chatMetadata) {
-            metadata = ctx.chatMetadata; settingUp = false; confirmation.close(); fill();
+            metadata = ctx.chatMetadata; groupList = undefined; fill();
         }
+        fillGroups(ctx, state);
         const ready = !!ctx.chat?.length;
         toggle.disabled = !ready;
         toggle.checked = state.enabled;
         $('#ari-auto-oracle-label').textContent = state.enabled ? '当前聊天：自动生成已开启' : '当前聊天：自动生成已关闭';
-        form.hidden = !ready || (!settingUp && !state.enabled);
-        $('#ari-auto-oracle-start-actions').hidden = !settingUp;
+        form.hidden = !ready;
         const regenerate = $('#ari-auto-oracle-regenerate');
-        regenerate.hidden = settingUp || !state.enabled;
-        regenerate.disabled = controller.busy || controller.pending;
-        const group = ctx.extensionSettings[SETTINGS_KEY].groups?.find(item => item.id === state.appendGroupId);
+        regenerate.disabled = !ready || controller.busy || controller.pending;
+        $('#ari-auto-oracle-append-choice').hidden = !appendMode.checked;
+        $('#ari-auto-oracle-replace-choice').hidden = appendMode.checked;
         $('#ari-auto-oracle-append-note').textContent = appendMode.checked
-            ? `自动骰子附在现有指令组后面，仅当前聊天生效；以后每次生成仅替换自动部分，不增加组数。${group ? `当前绑定：“${group.name}”。` : '首次成功时绑定当前选中的指令组。'}`
-            : '保持原模式：每个聊天复用自己的自动专用组，后续生成覆盖该组内容。';
-        $('#ari-auto-oracle-hint').textContent = !ready ? '请先打开一个聊天，每个聊天分别开启。'
-            : settingUp ? '确认间隔和提示词后，点击“开始自动生成”将立即调用一次。取消则不调用 API。'
-                : '只计新增 AI 楼层，重生成、滑动重抽和续写不计数。修改间隔会重新计数；修改提示词和数量从下次生成生效。';
-        const progress = `本轮已累计 ${state.progress}/${state.interval} 层 AI 回复。`;
+            ? '每次只更新目标组末尾的聊天专属自动骰子；手写指令保留。'
+            : replaceTarget.value ? '选定组的原有骰子将被整组替换，其他引用此组的聊天也会看到更新。'
+                : '每次更新本聊天的专用自动组，保留手写场景组和共享组。';
+        $('#ari-auto-oracle-hint').textContent = !ready ? '请先打开一个聊天。'
+            : '开启后按下方策略调用故事神谕。关闭时也可配置参数或手动生成一次。';
+        const parts = [];
+        if (state.triggerMode !== 'deck') parts.push(`本轮已累计 ${state.progress}/${state.interval} 层 AI 回复。`);
+        if (ready && state.enabled && state.triggerMode !== 'floor') {
+            const { decks } = inspectAutoDeck(ctx, state);
+            const lowest = decks.reduce((min, deck) => !min || deck.remaining < min.remaining ? deck : min, null);
+            parts.push(lowest ? `自动牌库剩余 ${lowest.remaining} / ${lowest.total} 张（≤ ${state.deckThreshold} 张时补货）。`
+                : '当前抽取范围内没有启用的自动牌库；可手动生成一次建立牌库。');
+        }
+        const progress = parts.join(' ');
         $('#ari-auto-oracle-progress').textContent = controller.busy ? `正在自动生成… ${progress}`
             : controller.pending ? `已达到生成条件，等待当前回复或神谕请求完成。${progress}`
                 : state.enabled ? progress : '关闭后不会自动调用神谕，已有配置仍保留可用。';
@@ -44,57 +82,50 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
         last.dataset.error = String(state.lastResult?.kind === 'error');
         $('#ari-auto-oracle-master-note').hidden = ctx.extensionSettings[SETTINGS_KEY].enabled;
     }
-    const cancelSetup = () => { settingUp = false; confirmation.close(); fill(); refresh(); };
     const read = () => {
-        const count = Number(interval.value);
-        if (!interval.reportValidity() || !Number.isSafeInteger(count) || count < 1) {
+        const count = interval.disabled ? controller.state().interval : Number(interval.value);
+        if (!interval.disabled && (!interval.reportValidity() || !Number.isSafeInteger(count) || count < 1)) {
             throw new Error('生成间隔须为大于等于 1 的整数。');
         }
         if (!commandCount.reportValidity() || Number(commandCount.value) > Number(diceSides.value)) throw new Error('指令条数须为 1 到骰子面数的整数。');
         if (!ruleCount.reportValidity()) throw new Error('骰子数量须为 1 到 10 的整数。');
-        return { interval: count, prompt: prompt.value, commandCount: Number(commandCount.value), ruleCount: Number(ruleCount.value), diceSides: Number(diceSides.value), mapping: mapping.value, appendMode: appendMode.checked, triggerOnSceneChange: scene.checked };
+        const deckThreshold = threshold.disabled ? controller.state().deckThreshold : Number(threshold.value);
+        if (!threshold.disabled && !threshold.reportValidity()) throw new Error('补货阈值须为 0 到 99 的整数。');
+        if (!threshold.disabled && deckThreshold >= Number(commandCount.value)) throw new Error('补货阈值必须小于每骰指令条数。');
+        return { interval: count, prompt: prompt.value, commandCount: Number(commandCount.value), ruleCount: Number(ruleCount.value), diceSides: Number(diceSides.value), mapping: mapping.value, appendMode: appendMode.checked, triggerOnSceneChange: scene.checked,
+            startMode: startMode.value, appendTargetId: appendTarget.value || null, replaceTargetId: replaceTarget.value || null,
+            triggerMode: triggerMode.value, drawMode: drawMode.value, deckThreshold };
     };
     const showError = error => {
         $('#ari-auto-oracle-result').textContent = error.message;
         $('#ari-auto-oracle-result').dataset.error = 'true';
     };
     toggle.addEventListener('change', () => {
-        if (!toggle.checked) { settingUp = false; controller.stop(); refresh(); return; }
-        toggle.checked = false;
-        confirmation.showModal();
-    });
-    $('#ari-auto-oracle-confirm-cancel').addEventListener('click', () => confirmation.close());
-    $('#ari-auto-oracle-confirm-ok').addEventListener('click', () => {
-        confirmation.close();
-        settingUp = true; fill(); refresh(); interval.focus();
-    });
-    form.addEventListener('submit', event => {
-        event.preventDefault();
-        if (!settingUp) return;
         try {
-            const values = read();
-            settingUp = false;
-            void controller.start(values);
+            if (toggle.checked) void controller.start(read());
+            else controller.stop();
             refresh();
-        } catch (error) { settingUp = true; refresh(); showError(error); }
+        } catch (error) { refresh(); showError(error); }
     });
+    form.addEventListener('submit', event => event.preventDefault());
     const update = () => {
-        if (settingUp || !controller.state().enabled) return;
-        try { controller.update(read()); } catch (error) { showError(error); }
+        if (!getContext().chat?.length) return;
+        try { controller.update(read()); refresh(); } catch (error) { showError(error); }
     };
+    for (const field of [startMode, appendTarget, replaceTarget, appendMode]) field.addEventListener('change', update);
     scene.addEventListener('change', update);
+    triggerMode.addEventListener('change', () => { triggerFields(); update(); });
+    drawMode.addEventListener('change', update);
+    threshold.addEventListener('change', update);
     interval.addEventListener('change', update);
     prompt.addEventListener('input', update);
     commandCount.addEventListener('change', update);
     ruleCount.addEventListener('change', update);
     diceSides.addEventListener('change', update);
     mapping.addEventListener('change', update);
-    appendMode.addEventListener('change', () => { if (settingUp) refresh(); else update(); });
     $('#ari-auto-oracle-regenerate').addEventListener('click', () => {
         try { controller.update(read()); void controller.regenerate(); refresh(); } catch (error) { showError(error); }
     });
-    $('#ari-auto-oracle-setup-cancel').addEventListener('click', cancelSetup);
-    dialog.addEventListener('close', cancelSetup);
     refresh();
     return { refresh };
 }

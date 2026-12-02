@@ -50,7 +50,7 @@ test('automatic budget follows count/die; custom budget stays fixed; negative mo
     current.skills[0].modifier = 10;
     assert.equal(skillErrors(current).length, 0);
     current.pointLimitMode = 'custom'; current.pointLimit = 0;
-    assert.match(skillErrors(current).join(), /合计 6 超过.*0/);
+    assert.deepEqual(skillErrors(current), []);
     current.diceSides = 100; syncSkillBudget(current);
     assert.equal(current.pointLimit, 0);
     assert.equal(current.skills[0].modifier, 10);
@@ -97,5 +97,7 @@ test('groups persist signed bonuses, custom budgets and independent loaded chats
     assert.equal(skillPointTotal(b), 0);
     assert.equal(normalizeSkillGroups(JSON.parse(JSON.stringify(library))).groups[0].pointLimit, 150);
     a.pointLimit = 100;
-    assert.throws(() => saveSkillGroup(library, group.id, a), /超过/);
+    saveSkillGroup(library, group.id, a);
+    assert.equal(group.pointLimit, 100);
+    assert.equal(skillPointTotal(group), 150);
 });

@@ -2,6 +2,7 @@ import { SKILL_SETTINGS_KEY, defaultSkillModifier, minSkillModifier, newSkillId,
     recommendedPointLimit, skillErrors, skillPointTotal, syncSkillBudget, skillFormula, skillOutcome, skillDcOffset, signedModifier, SKILL_VERSION } from './skills.js';
 import { SKILL_GROUPS_KEY, SKILL_TEMPLATES, addSkillTemplate, createSkillGroup, loadSkillGroup, saveSkillGroup,
     skillGroupMatches, uniqueSkillGroupName } from './skill-groups.js';
+import { narrativeConfig, saveNarrativeConfig } from './narrative.js';
 
 export function mountSkillUI(dialog, getContext, service) {
     const $ = selector => dialog.querySelector(selector);
@@ -162,6 +163,7 @@ export function mountSkillUI(dialog, getContext, service) {
         const dcOffset = skillDcOffset(config.diceSides, config.difficulty);
         $('#ari-skills-difficulty-note').textContent = `当前 d${config.diceSides} 难度偏移：${signedModifier(dcOffset)} DC。AI 仍按普通难度给出原始 DC；仅影响下一次新投骰。`;
         $('#ari-skills-enabled-label').textContent = config.enabled ? '主动检定已开启' : '主动检定已关闭';
+        $('#ari-skills-show-mechanics').checked = narrativeConfig(getContext()).showMechanics === true;
         $('#ari-skills-status').textContent = !canEdit() ? '请先打开一个聊天，再配置主角技能。'
             : state.error || (!state.ready ? '主动检定等候 MVU 提供待判定。' : '已连接 MVU · 技能表仅用于当前聊天');
         $('#ari-skills-errors').textContent = skillErrors(config).join('\n');
@@ -171,7 +173,7 @@ export function mountSkillUI(dialog, getContext, service) {
         const total = skillPointTotal(config);
         const validLimit = Number.isSafeInteger(config.pointLimit) && config.pointLimit >= 0;
         $('#ari-skill-point-total').textContent = !validLimit ? `已分配 ${total} 点，请填写有效总上限。`
-            : `已分配 ${total} / ${config.pointLimit} 点 · ${total > config.pointLimit ? `超出 ${total - config.pointLimit}` : `剩余 ${config.pointLimit - total}`} 点`;
+            : `已分配 ${total} / ${config.pointLimit} 点 · ${total > config.pointLimit ? `超出 ${total - config.pointLimit} 点，仍可使用和分享` : `剩余 ${config.pointLimit - total} 点`}`;
         $('#ari-skill-point-total').dataset.overspent = String(validLimit && total > config.pointLimit);
         $('#ari-skill-point-suggestion').textContent = `推荐 ${recommendedPointLimit(config)} 点：${config.skills.length} 项技能 × 默认加值 ${defaultSkillModifier(config.diceSides)}。当前为${config.pointLimitMode === 'auto' ? '自动预算，随技能数量调整' : '自定义预算'}，正负加值相抵。`;
         if (config.pointLimitMode === 'auto') $('#ari-skill-point-limit').value = config.pointLimit;
@@ -274,6 +276,13 @@ export function mountSkillUI(dialog, getContext, service) {
     $('#ari-skills-max').addEventListener('change', event => { store().maxChecks = Number(event.target.value); save(); refresh(); });
     $('#ari-skills-difficulty').addEventListener('change', event => { store().difficulty = event.target.value; save(); refresh(); });
     $('#ari-skills-criticals').addEventListener('change', event => { store().criticalEnabled = event.target.checked; save(); refresh(); });
+    $('#ari-skills-show-mechanics').addEventListener('change', event => {
+        if (!isCurrent()) return;
+        const ctx = getContext(), preferences = narrativeConfig(ctx);
+        preferences.showMechanics = event.target.checked;
+        preferences.configVersion++;
+        saveNarrativeConfig(ctx, preferences);
+    });
     for (const [selector, key] of passiveControls) {
         $(selector).addEventListener('change', ({ target }) => {
             if (!isCurrent() || !target.reportValidity()) return;

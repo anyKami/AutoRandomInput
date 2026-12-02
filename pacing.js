@@ -1,4 +1,5 @@
 import { reportsForSkillTurn } from './skill-stats.js';
+import { selectedExtra, SETTINGS_KEY } from './draw-state.js';
 
 export const initialPacing = () => ({ tension: 35, phase: 'calm', breathingLeft: 0, lastDelta: 0 });
 const phases = {
@@ -8,8 +9,14 @@ const phases = {
     breathing: { daily: 2.6, relationship: 2.6, atmosphere: 2.6, callback: 1.4, conflict: 0.25, obstacle: 0.25 },
 };
 
-export function nextPacing(previous, chat, index, legacyReport) {
-    const record = chat[index].extra?.auto_random_input;
+export function constrainPacing(pacing, beat, previous = pacing.tension) {
+    const tension = Math.max(beat?.tensionMin ?? 0, Math.min(beat?.tensionMax ?? 100, pacing.tension));
+    const phase = pacing.breathingLeft || tension <= 25 ? 'breathing' : tension >= 70 ? 'peak' : tension >= 45 ? 'rising' : 'calm';
+    return { ...pacing, tension, phase, lastDelta: tension - previous };
+}
+
+export function nextPacing(previous, chat, index, legacyReport, beat) {
+    const record = selectedExtra(chat[index])?.[SETTINGS_KEY];
     const { reports } = reportsForSkillTurn(chat, index, legacyReport);
     const adopted = new Set(reports.filter(r => r.处理 === '采用检定').map(r => r.检定ID));
     const failures = (record?.skills?.results ?? []).filter(r => adopted.has(r.id) && r.passed === false);
@@ -27,13 +34,16 @@ export function nextPacing(previous, chat, index, legacyReport) {
         tension += breathingLeft ? 5 : 12;
         breathingLeft = Math.max(0, breathingLeft - 1);
     }
-    tension = Math.min(100, Math.max(0, tension));
-    const phase = breathingLeft || tension <= 25 ? 'breathing' : tension >= 70 ? 'peak' : tension >= 45 ? 'rising' : 'calm';
-    return { tension, phase, breathingLeft, lastDelta: tension - previous.tension };
+    return constrainPacing({tension, breathingLeft}, beat, previous.tension);
 }
 
-export function weightedOrder(candidates, phase, random) {
-    const pool = candidates.map(candidate => ({ candidate, weight: phases[phase][candidate.metadata.topic] ?? (phase === 'breathing' ? 0.8 : 1) }));
+export function weightedOrder(candidates, phase, random, beat) {
+    const pool = candidates.map(candidate => {
+        const topic = candidate.metadata.topic;
+        const phaseWeight = phases[phase]?.[topic] ?? (phase === 'breathing' ? 0.8 : 1);
+        const beatWeight = beat?.preferTopics.includes(topic) ? 1.8 : beat?.reduceTopics.includes(topic) ? 0.45 : 1;
+        return { candidate, weight: phaseWeight * beatWeight };
+    });
     const ordered = [];
     let total = pool.reduce((sum, item) => sum + item.weight, 0);
     while (pool.length) {

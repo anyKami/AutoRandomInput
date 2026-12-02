@@ -1,4 +1,4 @@
-import { createGroup, DICE_SIDES, MAX_COMMANDS, NARRATIVE_TOPICS, normalizeCommandMetadata, uniqueName, validateCommandRanges } from './core.js';
+import { createGroup, DICE_SIDES, MAX_COMMANDS, NARRATIVE_TOPICS, SKILL_CONDITION_OUTCOMES, normalizeCommandMetadata, uniqueName, validateCommandRanges } from './core.js';
 import { createSkillGroup } from './skill-groups.js';
 import { isObject, normalizePassiveSettings, recommendedPointLimit, skillErrors, SKILL_DICE, SKILL_VERSION } from './skills.js';
 
@@ -11,7 +11,6 @@ function metadataOf(value, path) {
     requireValue(value.effect === undefined || ['event', 'detail'].includes(value.effect), path, 'effect 无效。');
     requireValue(value.topic === undefined || NARRATIVE_TOPICS.includes(value.topic), path, 'topic 无效。');
     requireValue(value.conditions === undefined || Array.isArray(value.conditions), path, 'conditions 须为数组。');
-    requireValue((value.conditions?.length ?? 0) <= 20, path, 'conditions 最多 20 项。');
     for (const [index, condition] of (value.conditions ?? []).entries()) {
         const location = `${path}条件 ${index + 1}`;
         requireValue(isObject(condition), location, '须为机器条件对象，不能填写自然语言字符串。');
@@ -27,7 +26,11 @@ function metadataOf(value, path) {
         } else if (condition.type === 'thread') {
             requireValue((typeof condition.threadId === 'string' && !!condition.threadId) || value.needsBinding === true, location, '须提供 threadId，或标记 needsBinding。');
             requireValue(['active', 'paused', 'completed'].includes(condition.status), location, '剧情线状态不受支持。');
-        } else requireValue(false, location, 'type 须为 stat、label 或 thread。');
+        } else if (condition.type === 'skill') {
+            requireValue(typeof condition.outcome === 'string' && Object.hasOwn(SKILL_CONDITION_OUTCOMES, condition.outcome), location, 'outcome 须为 critical_failure、critical_success、failure 或 pass。');
+            requireValue(condition.skillName === undefined || typeof condition.skillName === 'string', location, 'skillName 须为文字。');
+            requireValue(condition.includePassive === undefined || typeof condition.includePassive === 'boolean', location, 'includePassive 须为布尔值。');
+        } else requireValue(false, location, 'type 须为 stat、label、thread 或 skill。');
     }
     requireValue(value.threadId === undefined || typeof value.threadId === 'string', path, 'threadId 须为文字。');
     requireValue(value.needsBinding === undefined || typeof value.needsBinding === 'boolean', path, 'needsBinding 须为布尔值。');

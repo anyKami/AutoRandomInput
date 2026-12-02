@@ -5,8 +5,12 @@ import { SKILL_GROUPS_KEY, normalizeSkillGroups } from '../skill-groups.js';
 import { ORACLE_SETTINGS_KEY, normalizeOracleSettings } from '../oracle-config.js';
 import { createOracleRequestGate, createOracleService } from '../oracle-service.js';
 import { AUTO_ORACLE_KEY, autoOracleOwner, effectiveRandomSettings, normalizeAutoOracle, reconcileAutoOracleState, selectRandomGroup } from '../oracle-auto-state.js';
-import { installAutoOracle } from '../oracle-auto.js';
+import { inspectAutoDeck, installAutoOracle } from '../oracle-auto.js';
 import { parseConfigFile, serializeConfigFile } from '../config-transfer.js';
+import { collectDrawState, resetRuleDraws } from '../draw-state.js';
+import { NARRATIVE_KEY, foldNarrative, narrativeConfig, prepareNarrativeTurn } from '../narrative.js';
+import { createGroup } from '../core.js';
+import { createArcFromTemplate, setArcBeat } from '../story-arc.js';
 
 const reply = text => ({ is_user: false, is_system: false, mes: text, extra: {} });
 const bundle = (command = '新的剧情变化') => ({ format: 'auto-random-input', formatVersion: 1,
@@ -35,6 +39,7 @@ function fixture({ saved, fallbackEvent = false, afterCommands = false, hostStat
         chat: [reply('历史开场白')], chatMetadata: saved ? { [AUTO_ORACLE_KEY]: structuredClone(saved) } : {},
         extensionSettings: { [SETTINGS_KEY]: store, [SKILL_GROUPS_KEY]: normalizeSkillGroups(), [ORACLE_SETTINGS_KEY]: normalizeOracleSettings() },
         eventTypes: { GENERATION_STARTED: 'start', GENERATION_ENDED: 'end', GENERATION_STOPPED: 'stop', MESSAGE_RECEIVED: 'received', MESSAGE_SENT: 'sent', CHAT_CHANGED: 'chat',
+            MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', MESSAGE_EDITED: 'edited',
             ...(fallbackEvent ? {} : { CHARACTER_MESSAGE_RENDERED: 'rendered' }),
             ...(afterCommands ? { GENERATION_AFTER_COMMANDS: 'after-commands' } : {}) },
         eventSource: {
@@ -80,6 +85,340 @@ function fixture({ saved, fallbackEvent = false, afterCommands = false, hostStat
         },
     };
 }
+
+const deckParameters = { drawMode: 'deck', triggerMode: 'deck', deckThreshold: 1, commandCount: 3, ruleCount: 2, diceSides: 6 };
+function deckFixture(options) {
+    const h = fixture({ run: async () => JSON.stringify(autoBundle(deckParameters)), ...options });
+    h.store.enabled = true;
+    return h;
+}
+function addDraw(h) {
+    const current = effectiveRandomSettings(h.ctx);
+    const record = createRollRecord(current, () => 0, collectDrawState(h.ctx.chat));
+    return h.ctx.chat.push({ is_user: true, mes: '行动', extra: { [SETTINGS_KEY]: record } }) - 1;
+}
+
+test('default generation preserves a handwritten scene and adds the chat-owned rules to actual narrative draws', async () => {
+    const h = deckFixture(), manual = h.store.groups[0];
+    h.store.enabled = true;
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, sceneGroupId: manual.id, sceneRevision: 'A', sceneGroupRevision: 'A' };
+    const before = structuredClone(manual);
+    await h.start(3, '', deckParameters);
+    const config = narrativeConfig(h.ctx), state = h.controller.state();
+    assert.deepEqual(manual, before);
+    assert.equal(config.sceneGroupId, manual.id);
+    assert.notEqual(state.groupId, manual.id);
+    const turn = prepareNarrativeTurn(effectiveRandomSettings(h.ctx), config, foldNarrative(h.ctx.chat), () => 0);
+    assert.deepEqual(new Set(turn.rolls.map(roll => roll.groupId)), new Set([manual.id, state.groupId]));
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 2);
+});
+
+test('wait-on-enable and one-off regeneration while disabled make exactly the requested calls', async () => {
+    const h = fixture();
+    await h.controller.start({ startMode: 'wait', interval: 2 });
+    assert.equal(h.requests.length, 0);
+    await h.receive(); await h.receive();
+    assert.equal(h.requests.length, 1);
+    h.controller.stop();
+    await h.controller.regenerate();
+    assert.equal(h.controller.state().enabled, false);
+    await h.receive(); await h.receive();
+    assert.equal(h.requests.length, 2);
+});
+
+test('an act-only append follows the active act and discards a late batch after a beat change', async () => {
+    const h = deckFixture(), first = h.store.groups[0], second = createGroup('第二幕');
+    h.store.groups.push(second); h.store.enabled = true;
+    const arc = createArcFromTemplate('mystery');
+    arc.beats[0].sceneGroupId = first.id; arc.beats[1].sceneGroupId = second.id;
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, arcEnabled: true, arc };
+    await h.start(3, '', { ...deckParameters, appendMode: true });
+    assert.equal(h.controller.state().appendGroupId, first.id);
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 2);
+    const previous = structuredClone(h.controller.state().appendRules), slow = deferred();
+    h.setRun(() => slow.promise);
+    const pending = h.controller.regenerate(); await tick();
+    setArcBeat(h.ctx.chat, 1, arc.beats[1].title, arc);
+    slow.resolve(JSON.stringify(autoBundle(deckParameters))); await pending;
+    assert.deepEqual(h.controller.state().appendRules, previous);
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 0);
+    h.setRun(async () => JSON.stringify(autoBundle(deckParameters)));
+    await h.controller.regenerate();
+    assert.equal(h.controller.state().appendGroupId, second.id);
+});
+
+test('explicit replacement updates only its named group; a saved branch does not inherit write permission', async () => {
+    const h = deckFixture(), manual = h.store.groups[0], selected = createGroup('指定替换');
+    h.store.groups.push(selected);
+    h.ctx.chatMetadata.integrity = 'parent';
+    const before = structuredClone(manual);
+    await h.start(7, '', { ...deckParameters, replaceTargetId: selected.id });
+    assert.deepEqual(manual, before);
+    assert.equal(activeGroup(effectiveRandomSettings(h.ctx)).id, selected.id);
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 2);
+    const parentGroup = structuredClone(selected);
+    const metadata = { ...structuredClone(h.ctx.chatMetadata), integrity: 'branch' };
+    await h.switchChat('分支', structuredClone(h.ctx.chat), metadata);
+    assert.equal(h.controller.state().replaceTargetId, null);
+    await h.controller.regenerate();
+    assert.notEqual(h.controller.state().groupId, selected.id);
+    assert.deepEqual(h.store.groups.slice(0, 2), [before, parentGroup]);
+});
+
+test('a pinned append target survives changing acts and is monitored only when the target is actually drawn', async () => {
+    const h = deckFixture(), first = h.store.groups[0], second = createGroup('第二幕');
+    h.store.groups.push(second);
+    const arc = createArcFromTemplate('mystery');
+    arc.beats[0].sceneGroupId = first.id; arc.beats[1].sceneGroupId = second.id;
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, arcEnabled: true, arc };
+    await h.start(5, '', { ...deckParameters, appendMode: true, appendTargetId: second.id });
+    assert.equal(h.controller.state().appendGroupId, second.id);
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 0);
+    setArcBeat(h.ctx.chat, 1, arc.beats[1].title, arc);
+    const config = narrativeConfig(h.ctx), effective = effectiveRandomSettings(h.ctx);
+    const turn = prepareNarrativeTurn(effective, config, foldNarrative(h.ctx.chat, h.ctx.chat.length, {arcConfig: config}));
+    assert.ok(turn.rolls.some(roll => roll.ruleId === h.controller.state().appendRules[0].id));
+    assert.deepEqual(inspectAutoDeck(h.ctx).decks.map(deck => deck.id), h.controller.state().appendRules.map(rule => rule.id));
+    h.controller.update({ appendTargetId: first.id });
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 0, 'do not refill a different destination from a depleted old batch');
+});
+
+for (const change of ['target', 'deleted', 'swipe', 'edited rules']) test('a late explicit replacement preserves player edits after ' + change, async () => {
+    const pending = deferred(), h = fixture({ run: () => pending.promise });
+    const first = h.store.groups[0], second = createGroup('第二个目标');
+    h.store.groups.push(second);
+    h.controller.update({ replaceTargetId: first.id });
+    const request = h.controller.regenerate(); await tick();
+    if (change === 'target') h.controller.update({ replaceTargetId: second.id });
+    if (change === 'deleted') h.store.groups.shift();
+    if (change === 'swipe') h.ctx.chat[0].swipe_id = 1;
+    if (change === 'edited rules') first.rules[0].commands[0] = '保留玩家的新内容';
+    const original = structuredClone(h.store.groups);
+    pending.resolve(JSON.stringify(autoBundle())); await request;
+    assert.deepEqual(h.store.groups, original);
+    assert.equal(h.controller.state().enabled, false);
+});
+
+test('loading a legacy owned state pointing at a handwritten scene keeps a single scene layer and writes the next result separately', async () => {
+    const h = fixture(), old = h.store.groups[0], before = structuredClone(old);
+    h.store.enabled = true;
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY] = { enabled: true, ownerKey: autoOracleOwner(h.ctx), groupId: old.id, useGroup: false };
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, sceneGroupId: old.id, sceneRevision: 'A', sceneGroupRevision: 'A' };
+    await h.emit('CHAT_CHANGED');
+    assert.equal(h.store.groups.length, 1);
+    await h.controller.regenerate();
+    assert.deepEqual(old, before); assert.equal(narrativeConfig(h.ctx).sceneGroupId, old.id);
+    assert.notEqual(h.controller.state().groupId, old.id);
+    assert.equal(h.store.groups.length, 2);
+});
+
+test('a disabled one-off waiting for the main model is discarded when its act changes', async () => {
+    const hostState = { generating: true }, h = deckFixture({ hostState });
+    const arc = createArcFromTemplate('mystery');
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, arcEnabled: true, arc };
+    await h.controller.regenerate();
+    assert.equal(h.controller.pending, true);
+    setArcBeat(h.ctx.chat, 1, arc.beats[1].title, arc);
+    hostState.generating = false;
+    await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.controller.pending, false);
+    assert.equal(h.controller.state().enabled, false);
+});
+
+test('a historical send resolves the automatic layer at the requested visible prefix', async () => {
+    const h = deckFixture(), arc = createArcFromTemplate('mystery');
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, arcEnabled: true, arc };
+    await h.start(5, '', deckParameters);
+    const first = h.controller.state().groupId;
+    h.ctx.chat.push(reply('新一幕'));
+    setArcBeat(h.ctx.chat, 1, arc.beats[1].title, arc);
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, undefined);
+    assert.equal(effectiveRandomSettings(h.ctx, 1).autoNarrativeGroupId, first);
+    assert.equal(inspectAutoDeck(h.ctx).decks.length, 0);
+});
+
+test('legacy auto settings default to floors and dice, and invalid deck settings preserve the saved configuration', async () => {
+    const h = deckFixture();
+    const { drawMode, triggerMode, deckThreshold, lastTriggeredDeckSignature } = h.controller.state();
+    assert.deepEqual([drawMode, triggerMode, deckThreshold, lastTriggeredDeckSignature], ['dice', 'floor', 0, null]);
+    for (const override of [{ deckThreshold: 3 }, { deckThreshold: 1.5 }, { deckThreshold: -1 }, { deckThreshold: 100 }, { triggerMode: 'invalid' }]) {
+        assert.throws(() => h.start(1, '', { ...deckParameters, ...override }), /阈值|触发/);
+    }
+    await h.start(1, '', deckParameters);
+    assert.throws(() => h.controller.update({ interval: 1, prompt: '', deckThreshold: 3 }), /补货阈值必须小于每骰指令条数/);
+    assert.equal(h.controller.state().deckThreshold, 1);
+});
+
+for (const appendMode of [false, true]) test(`deck-only Oracle refills once after a committed draw and the main reply (append: ${appendMode})`, async () => {
+    const h = deckFixture();
+    const manual = h.store.groups[0], original = structuredClone(manual);
+    await h.start(1, '', { ...deckParameters, appendMode });
+    const rules = () => appendMode ? h.controller.state().appendRules : activeGroup(effectiveRandomSettings(h.ctx)).rules;
+    const old = rules().map(rule => rule.id);
+    assert.ok(rules().every(rule => rule.drawMode === 'deck'));
+    await h.receive(); await h.receive();
+    assert.equal(h.requests.length, 1, 'full managed decks survive floor intervals');
+    await h.emit('MESSAGE_SENT', addDraw(h)); await tick();
+    assert.equal(h.requests.length, 1);
+    await h.emit('GENERATION_STARTED', 'normal', {}, false);
+    await h.emit('MESSAGE_SENT', addDraw(h)); await tick();
+    assert.equal(h.requests.length, 1, 'body generation has priority');
+    const id = h.ctx.chat.push(reply('新回复')) - 1;
+    await h.emit('MESSAGE_RECEIVED', id, 'normal');
+    await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 2);
+    assert.ok(rules().every(rule => !old.includes(rule.id) && rule.drawMode === 'deck'));
+    assert.equal(h.controller.state().progress, 0);
+    assert.deepEqual(manual, original);
+    assert.equal(h.store.groups.length, appendMode ? 1 : 2);
+});
+
+test('deck failure is latched across duplicate events, replacements and restored chat; a new draw may retry', async () => {
+    const h = deckFixture(); await h.start(99, '', deckParameters);
+    const rules = activeGroup(effectiveRandomSettings(h.ctx)).rules;
+    h.setRun(async () => { throw new Error('离线'); });
+    addDraw(h);
+    const id = addDraw(h);
+    await h.emit('MESSAGE_SENT', id); await tick();
+    assert.equal(h.controller.state().lastResult.kind, 'error');
+    const failedSignature = h.controller.state().lastTriggeredDeckSignature;
+    assert.ok(failedSignature);
+    await h.send('本轮没有消费自动牌'); await h.receive();
+    await h.receive(); await h.emit('CHAT_CHANGED'); await tick();
+    for (const type of ['regenerate', 'swipe', 'continue']) await h.receive('替换', 'normal', type, true);
+    assert.equal(h.requests.length, 2);
+    assert.deepEqual(activeGroup(effectiveRandomSettings(h.ctx)).rules, rules);
+    await h.emit('MESSAGE_SENT', addDraw(h)); await tick();
+    assert.equal(h.requests.length, 3);
+    assert.notEqual(h.controller.state().lastTriggeredDeckSignature, failedSignature);
+    h.setRun(async () => JSON.stringify(autoBundle(deckParameters)));
+    await h.controller.regenerate();
+    assert.notEqual(activeGroup(effectiveRandomSettings(h.ctx)).rules[0].id, rules[0].id);
+});
+
+for (const event of ['GENERATION_STARTED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'CHAT_CHANGED']) {
+    test(`${event} invalidates waiting and in-flight deck refills`, async () => {
+        for (const mainBusy of [true, false]) {
+            const h = deckFixture(); await h.start(99, '', deckParameters);
+            const pending = deferred();
+            h.setRun(() => pending.promise);
+            const group = activeGroup(effectiveRandomSettings(h.ctx)), original = structuredClone(group);
+            addDraw(h);
+            if (mainBusy) await h.emit('GENERATION_STARTED', 'normal', {}, false);
+            const id = addDraw(h);
+            await h.emit('MESSAGE_SENT', id); await tick();
+            assert.equal(h.requests.length, mainBusy ? 1 : 2);
+            if (event === 'MESSAGE_DELETED') h.ctx.chat.splice(id, 1);
+            if (event === 'MESSAGE_SWIPED') h.ctx.chat[id].swipe_id = 1;
+            if (event === 'CHAT_CHANGED') await h.switchChat('另一聊天');
+            else await h.emit(event, ...(event === 'GENERATION_STARTED' ? ['regenerate', {}, false] : [id]));
+            await h.emit('GENERATION_ENDED'); await tick();
+            assert.equal(h.requests.length, mainBusy ? 1 : 2);
+            if (!mainBusy) assert.equal(h.requests[1][1].signal.aborted, true);
+            pending.resolve(JSON.stringify(autoBundle(deckParameters))); await tick();
+            assert.deepEqual(group, original);
+        }
+    });
+}
+
+test('managed deck inspection ignores unrelated, inherited and expired groups and uses selected swipe history', async () => {
+    const h = deckFixture(); await h.start(99, '', deckParameters);
+    const auto = h.controller.state();
+    const scene = { ...narrativeConfig(h.ctx), enabled: true, sceneRevision: 'A', sceneGroupRevision: 'A', sceneGroupId: auto.groupId };
+    const inspect = (overrides, config = scene) => inspectAutoDeck(h.ctx, { ...auto, ...overrides }, config);
+    const id = addDraw(h);
+    const second = h.ctx.chat[addDraw(h)];
+    second.extra[SETTINGS_KEY].rolls.pop();
+    assert.deepEqual(inspect({}).decks.map(deck => deck.remaining), [1, 2]);
+    assert.equal(inspect({}).depleted, true);
+    h.ctx.chat[id].swipe_id = 1;
+    h.ctx.chat[id].swipe_info = [{ extra: h.ctx.chat[id].extra }, { extra: {} }];
+    assert.deepEqual(inspect({}).decks.map(deck => deck.remaining), [2, 3]);
+    // A player may bind this same deck as the long group; count it once.
+    assert.equal(inspect({}, { ...scene, longGroupId: auto.groupId }).decks.length, 2);
+    assert.equal(inspect({ useGroup: false }, { enabled: false }).decks.length, 0);
+    assert.equal(inspect({ appendMode: true, appendGroupId: 'unrelated', appendRules: h.store.groups.at(-1).rules }).decks.length, 0);
+    h.store.enabled = false;
+    assert.equal(inspect({}).decks.length, 0);
+
+});
+
+test('once-only cards can exhaust the available pool, and both-mode invalidates its coalesced queue after deletion', async () => {
+    const h = deckFixture();
+    await h.start(1, '', { ...deckParameters, triggerMode: 'both', deckThreshold: 0 });
+    const rules = activeGroup(effectiveRandomSettings(h.ctx)).rules;
+    for (const rule of rules) rule.commandMetadata = rule.commands.map(() => ({ once: true }));
+    addDraw(h); addDraw(h); addDraw(h);
+    const { decks } = inspectAutoDeck(h.ctx);
+    assert.deepEqual(decks.map(deck => [deck.available, deck.remaining]), [[0, 0], [0, 0]]);
+    await h.emit('GENERATION_STARTED', 'normal', {}, false);
+    const id = h.ctx.chat.push(reply('待删除的回复')) - 1;
+    await h.emit('MESSAGE_RECEIVED', id, 'normal');
+    h.ctx.chat.splice(id - 1);
+    await h.emit('MESSAGE_DELETED', id - 1);
+    await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 1);
+});
+
+test('a replacement identified only by the received type discards the pending deck request', async () => {
+    const h = deckFixture(); await h.start(99, '', deckParameters);
+    addDraw(h);
+    await h.emit('GENERATION_STARTED', 'normal', {}, false);
+    await h.emit('MESSAGE_SENT', addDraw(h));
+    const id = h.ctx.chat.push(reply('续写')) - 1;
+    await h.emit('MESSAGE_RECEIVED', id, 'continue');
+    await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 1);
+});
+
+test('a fork keeps a failed refill latched when its copied deck has the same draw history', async () => {
+    const h = deckFixture(); await h.start(99, '', deckParameters);
+    h.setRun(async () => { throw new Error('离线'); });
+    addDraw(h); await h.emit('MESSAGE_SENT', addDraw(h)); await tick();
+    assert.equal(h.requests.length, 2);
+    await h.switchChat('新分支', structuredClone(h.ctx.chat), structuredClone(h.ctx.chatMetadata));
+    await h.receive(); await h.send(); await h.receive();
+    assert.equal(h.requests.length, 2);
+});
+
+test('a dedicated deck on a branch keeps its own IDs and inherits only visible draws and resets', async () => {
+    const h = deckFixture(); await h.start(99, '', deckParameters);
+    const parentRule = activeGroup(effectiveRandomSettings(h.ctx)).rules[0];
+    const first = addDraw(h);
+    const selected = h.ctx.chat[first];
+    selected.swipe_id = 0;
+    selected.swipe_info = [{ extra: selected.extra }, { extra: {} }];
+    const reset = h.ctx.chat.push(reply('洗牌')) - 1;
+    resetRuleDraws(h.ctx.chat, parentRule.id, 'deck');
+    const parentChat = structuredClone(h.ctx.chat);
+    await h.switchChat('分支', structuredClone(h.ctx.chat), structuredClone(h.ctx.chatMetadata));
+    const branchId = activeGroup(effectiveRandomSettings(h.ctx)).rules[0].id;
+    assert.notEqual(branchId, parentRule.id);
+    const drawn = () => [...(collectDrawState(h.ctx.chat).get(branchId)?.drawn ?? [])];
+    assert.deepEqual(drawn(), []);
+    h.ctx.chat.splice(reset);
+    assert.deepEqual(drawn(), ['slot:0']);
+    h.ctx.chat[first].swipe_id = 1;
+    assert.deepEqual(drawn(), []);
+    h.ctx.chat[first].swipe_id = 0;
+    addDraw(h);
+    assert.deepEqual(drawn(), ['slot:0', 'slot:1']);
+    assert.deepEqual([...collectDrawState(h.ctx.chat).get(parentRule.id).drawn], ['slot:0']);
+    assert.equal(parentChat[first].extra[SETTINGS_KEY].rolls[0].ruleId, parentRule.id);
+});
+
+test('both triggers coalesce when the same main reply meets the floor and deck thresholds', async () => {
+    const h = deckFixture(); await h.start(1, '', { ...deckParameters, triggerMode: 'both' });
+    await h.receive();
+    assert.equal(h.requests.length, 2);
+    addDraw(h);
+    await h.emit('GENERATION_STARTED', 'normal', {}, false);
+    await h.emit('MESSAGE_SENT', addDraw(h));
+    const id = h.ctx.chat.push(reply('两项触发都满足')) - 1;
+    await h.emit('MESSAGE_RECEIVED', id, 'normal'); await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 3);
+});
 
 test('defaults are off; opening settings, receiving replies, and restoring a chat never call the API', async () => {
     const h = fixture();
@@ -136,7 +475,6 @@ test('automatic defaults use recent plot and world info while manual defaults re
 
 test('manual automatic regeneration uses current settings and replaces the current group while preserving the interval progress', async () => {
     const h = fixture();
-    assert.throws(() => h.controller.regenerate(), /开启/);
     await h.start(3);
     await h.receive();
     const groupId = h.controller.state().groupId;
@@ -634,7 +972,7 @@ test('oracle initializes the MVU scene on first request and drops a response aft
         assert.equal(scene.sceneValue, position);
         assert.equal(h.store.groups.length, oldGroups + Number(!changesDuringRequest));
         if (changesDuringRequest) assert.equal(scene.sceneGroupId, null);
-        else assert.equal(scene.sceneGroupRevision, scene.sceneRevision);
+        else assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, h.controller.state().groupId);
         assert.equal(h.requests.length, 1);
     }
 });
@@ -655,24 +993,24 @@ test('branch ownership also isolates the narrative automatic scene layer without
     const original = structuredClone(h.store.groups.find(group => group.id === h.controller.state().groupId));
     const metadata = { ...structuredClone(parent.metadata), integrity: 'narrative-branch' };
     await h.switchChat('剧情分支', structuredClone(parent.chat), metadata);
-    const config = h.ctx.chatMetadata[NARRATIVE_KEY], id = config.sceneGroupId;
+    const config = narrativeConfig(h.ctx), id = effectiveRandomSettings(h.ctx).autoNarrativeGroupId;
     assert.notEqual(id, original.id);
     assert.equal(h.controller.state().groupId, id);
     assert.equal(config.longGroupId, longGroupId);
     assert.equal(config.preferences, '多一点日常');
     assert.deepEqual(config.topicPreferences, { daily: 'prefer' });
     assert.deepEqual(config.blockedTopics, { conflict: 3 });
-    assert.equal(config.sceneGroupRevision, config.sceneRevision);
+    assert.equal(config.sceneGroupId, null);
     assert.equal(h.store.groups.length, 3, 'the auto group and scene binding share one copy');
     const branchGroup = h.store.groups.find(group => group.id === id);
     branchGroup.rules[0].commandMetadata[0].conditions[0].value = '室外';
     assert.deepEqual(h.store.groups.find(group => group.id === original.id), original);
     h.setRun(async () => JSON.stringify(autoBundle({ command: '只适合分支的新指令' })));
     await h.send(); await h.receive();
-    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, id);
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, id);
     assert.equal(h.store.groups.find(group => group.id === id).rules[0].commands[0], '只适合分支的新指令');
     assert.deepEqual(h.store.groups.find(group => group.id === original.id), original);
-    assert.equal(parent.metadata[NARRATIVE_KEY].sceneGroupId, original.id);
+    assert.equal(parent.metadata[NARRATIVE_KEY].sceneGroupId, undefined);
 });
 
 for (const legacy of [false, true]) test(`${legacy ? 'an ownerless legacy' : 'a copied'} automatic state isolates a scene group rebound after its previous automatic update`, async () => {
@@ -690,10 +1028,10 @@ for (const legacy of [false, true]) test(`${legacy ? 'an ownerless legacy' : 'a 
     await h.switchChat('已重新绑定场景的分支', structuredClone(h.ctx.chat), branch);
     const branchSceneId = h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId;
     assert.notEqual(h.controller.state().groupId, automaticId);
-    assert.notEqual(branchSceneId, scene.id);
+    assert.equal(branchSceneId, scene.id);
     assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].preferences, '保留新偏好');
     await h.start();
-    assert.equal(h.controller.state().groupId, branchSceneId);
+    assert.notEqual(h.controller.state().groupId, branchSceneId);
     assert.deepEqual(h.store.groups.find(group => group.id === scene.id), original);
 });
 
@@ -713,7 +1051,8 @@ test('owner migration does not create duplicate groups when the automatic and sc
     const groupCount = h.store.groups.length;
     await h.start();
     assert.equal(h.store.groups.length, groupCount + 1);
-    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, h.controller.state().groupId);
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, 'missing-scene');
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, h.controller.state().groupId);
 });
 
 test('an automatic narrative result preserves preferences and automatic parameters edited while it was running', async () => {
@@ -727,14 +1066,14 @@ test('an automatic narrative result preserves preferences and automatic paramete
     h.controller.update({ interval: 5, prompt: '下一次自动要求', diceSides: 100, commandCount: 2, ruleCount: 1, mapping: 'even' });
     response.resolve(JSON.stringify(autoBundle())); await pending;
     const narrative = h.ctx.chatMetadata[NARRATIVE_KEY], automatic = h.controller.state();
-    assert.ok(narrative.sceneGroupId);
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, automatic.groupId);
     assert.equal(narrative.preferences, '新的用户偏好');
     assert.deepEqual(narrative.topicPreferences, { conflict: 'reduce' });
     assert.equal(narrative.eventBudget, 0);
     assert.equal(automatic.prompt, '下一次自动要求');
     assert.equal(automatic.diceSides, 100); assert.equal(automatic.mapping, 'even');
     assert.equal(automatic.commandCount, 2); assert.equal(automatic.ruleCount, 1);
-    assert.equal(h.store.groups.find(group => group.id === narrative.sceneGroupId).rules[0].diceSides, 20, 'the in-flight response still uses its original parameter snapshot');
+    assert.equal(h.store.groups.find(group => group.id === automatic.groupId).rules[0].diceSides, 20, 'the in-flight response still uses its original parameter snapshot');
 });
 
 for (const key of ['sceneGroupId', 'longGroupId']) test(`rebinding ${key} while a narrative request is pending retains the user's new choice`, async () => {
@@ -880,7 +1219,7 @@ test('copying or exporting the visible appended group can freeze it as ordinary 
     assert.equal(h.store.groups.length, 1, 'copying a snapshot in memory does not allocate a group automatically');
 });
 
-test('changing placement while a request is in flight uses the current checkbox setting', async () => {
+test('changing placement while a request is in flight discards the old placement', async () => {
     const response = deferred(), h = fixture({ run: () => response.promise });
     const request = h.start(3);
     await tick();
@@ -890,7 +1229,7 @@ test('changing placement while a request is in flight uses the current checkbox 
     await request;
     assert.equal(h.requests.length, 1);
     assert.equal(h.store.groups.length, 1, 'late default-mode response must not create a group after append is selected');
-    assert.equal(activeGroup(effectiveRandomSettings(h.ctx)).rules.length, h.store.groups[0].rules.length + 3);
+    assert.deepEqual(h.controller.state().appendRules, []);
 });
 
 test('narrative append selects an active scene group ahead of the long group', async () => {
@@ -948,7 +1287,8 @@ for (const legacyMode of [null, true, false]) for (const trigger of ['manual reg
     assert.equal(h.controller.state().lastResult.kind, 'success');
     assert.deepEqual(h.store.groups.find(group => group.id === long.id), originalGroups[0], 'the usual group must remain unchanged');
     assert.deepEqual(h.store.groups.find(group => group.id === scene.id), originalGroups[1], 'the parent scene group must remain unchanged');
-    const branchId = h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId;
+    const branchId = effectiveRandomSettings(h.ctx).autoNarrativeGroupId;
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, scene.id);
     assert.notEqual(branchId, scene.id);
     assert.equal(h.controller.state().groupId, branchId);
     assert.equal(h.store.groups.length, originalGroups.length + 1, 'allocate only one independent scene group');
@@ -1010,7 +1350,8 @@ for (const legacyMode of [null, true, false]) for (const deleteScene of [false, 
     if (!deleteScene) assert.deepEqual(h.store.groups.find(group => group.id === scene.id), originalGroups[1]);
     assert.equal(h.store.groups.length, groupCount, 'an existing independent group must be reused even if the inherited scene was deleted');
     assert.equal(h.controller.state().groupId, dedicated);
-    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, dedicated);
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, scene.id);
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, dedicated);
     assert.equal(h.store.groups.find(group => group.id === dedicated).rules[0].commands[0], '复用分支独立组');
 });
 
@@ -1037,11 +1378,10 @@ for (const appendMode of [false, true]) test(`a narrative branch applies an in-f
     assert.equal(h.requests.length, 2);
     assert.equal(h.controller.state().lastResult.kind, 'success');
     assert.deepEqual(h.store.groups.slice(0, before.length), before);
-    assert.equal(h.store.groups.length, before.length + Number(!appendMode));
-    const id = h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId;
-    if (appendMode) assert.equal(id, scene.id);
-    else assert.notEqual(id, scene.id);
-    assert.equal(effectiveRandomSettings(h.ctx).groups.find(group => group.id === id).rules.at(-1).commands[0], '请求期间切换模式后的结果');
+    assert.equal(h.store.groups.length, before.length);
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneGroupId, scene.id);
+    if (appendMode) assert.equal(effectiveRandomSettings(h.ctx).groups.find(group => group.id === scene.id).rules.at(-1).commands[0], '请求期间切换模式后的结果');
+    else assert.equal(h.controller.state().groupId, null, 'a stale append request cannot allocate a dedicated group');
 });
 
 test('a frozen copy does not steal the future append target when next interval generates', async () => {
@@ -1082,7 +1422,7 @@ test('scene changes wake Oracle once after MVU settles, with fresh scene context
     assert.equal(h.requests.length,2);
     assert.match(h.requests[1][0][1].content,/当前场景变量（stat_data.place）：古墓/);
     const scene = h.ctx.chatMetadata[NARRATIVE_KEY];
-    assert.equal(scene.sceneGroupRevision,scene.sceneRevision);
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId,h.controller.state().groupId);
     assert.equal(h.controller.state().lastTriggeredSceneRevision,scene.sceneRevision);
     assert.equal(h.controller.state().progress,0);
     position = '弃用场景';
@@ -1154,8 +1494,8 @@ for (const manual of [false, true]) test(`a new scene ${manual ? 'waits for manu
     assert.equal(h.requests.length, 3);
     assert.match(h.requests[2][0][1].content, /当前场景变量（stat_data.place）：钟楼/);
     const config = h.ctx.chatMetadata[NARRATIVE_KEY];
-    assert.equal(config.sceneGroupRevision, config.sceneRevision);
-    assert.equal(h.store.groups.find(group => group.id === config.sceneGroupId).rules[0].commands[0], '检查钟楼');
+    assert.equal(config.sceneGroupId, null);
+    assert.equal(h.store.groups.find(group => group.id === effectiveRandomSettings(h.ctx).autoNarrativeGroupId).rules[0].commands[0], '检查钟楼');
 });
 
 test('late scene writes wait for visible data; append uses the long group and leaves the expired scene inactive', async t => {

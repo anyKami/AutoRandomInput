@@ -1,6 +1,8 @@
 import { foldNarrative } from './narrative.js';
 import { reportsForSkillTurn } from './skill-stats.js';
 import { skillFormula, skillOutcome } from './skills.js';
+import { visibleArcEvents } from './story-arc.js';
+import { selectedExtra, SETTINGS_KEY } from './draw-state.js';
 
 const labels = { create:'新建', advance:'推进', correct:'纠正', pause:'暂停', complete:'完结', resume:'恢复' };
 const statuses = { active:'进行中', paused:'已暂停', completed:'已完结' };
@@ -14,6 +16,7 @@ export function buildAdventureChronicle(chat = [], options = {}) {
         format = 'full', legacyReport, exportedAt } = options;
     const entries = [];
     const add = (index, kind, text, threadId) => entries.push({ floor: index + 1, kind, text: line(text), threadId });
+    for (const event of visibleArcEvents(chat)) add(event.index, '剧作幕次', '切换至「' + event.beatTitle + '」');
     const { threads } = foldNarrative(chat, chat.length, { legacyReport,
         onThreadEvent(index, id, type, fact, user) {
             add(index, '剧情线', `${user ? '用户' : ''}${labels[type]}${fact ? ' · ' + fact : ''}`, id);
@@ -24,7 +27,7 @@ export function buildAdventureChronicle(chat = [], options = {}) {
     let previousScene;
     chat.forEach((message, i) => {
         if (!message?.is_user || message.is_system) return;
-        const record = message.extra?.auto_random_input;
+        const record = selectedExtra(message)?.[SETTINGS_KEY];
         const turn = record?.narrative, value = turn?.snapshot?.sceneValue;
         if (includeSceneChanges && value != null) {
             const current = sceneName(value), path = turn.snapshot.scenePath ?? '';

@@ -1,8 +1,9 @@
 export const SETTINGS_KEY = 'auto_random_input';
 const RESET_KEY = 'auto_random_input_draw_resets';
+const INHERITED_DRAWS = 'auto_random_input_draw_copies';
 
-function selectedExtra(message) {
-    return message.swipe_info?.[message.swipe_id ?? 0]?.extra ?? message.extra;
+export function selectedExtra(message) {
+    return message?.swipe_info?.[message.swipe_id ?? 0]?.extra ?? message?.extra;
 }
 
 // A reset follows the message and its selected swipe through saves and branches.
@@ -20,6 +21,24 @@ export function resetRuleDraws(chat, ruleId, kind) {
     return true;
 }
 
+// Branches own new rules. Link only the historical draws/resets already present
+// at the fork, including alternate swipes, without changing the frozen rolls.
+export function inheritRuleDraws(chat, copies) {
+    for (const message of chat) {
+        if (!message || message.is_system) continue;
+        const extras = new Set([message.extra, ...(message.swipe_info ?? []).map(swipe => swipe?.extra)]);
+        for (const extra of extras) {
+            if (!extra) continue;
+            const ids = new Set([...(extra[SETTINGS_KEY]?.rolls ?? []), ...(extra[RESET_KEY] ?? [])].map(item => item?.ruleId));
+            const inherited = extra[INHERITED_DRAWS] ?? [];
+            for (const [from, to] of inherited) if (ids.has(from)) ids.add(to);
+            const links = [...copies].filter(([from]) => ids.has(from));
+            if (!links.length) continue;
+            extra[INHERITED_DRAWS] = [...inherited, ...links];
+        }
+    }
+}
+
 export function collectDrawState(chat, until = chat.length) {
     const byRule = new Map();
     const historyFor = id => {
@@ -29,6 +48,11 @@ export function collectDrawState(chat, until = chat.length) {
     for (const message of chat.slice(0, until)) {
         if (!message || message.is_system) continue;
         const extra = selectedExtra(message);
+        const targets = id => {
+            const ids = new Set([id]);
+            for (const [from, to] of extra?.[INHERITED_DRAWS] ?? []) if (ids.has(from)) ids.add(to);
+            return ids;
+        };
         const record = message.is_user && extra?.[SETTINGS_KEY];
         for (const roll of record?.rolls ?? []) {
             if (!roll?.ruleId || !roll.slotKey) continue;
@@ -36,19 +60,23 @@ export function collectDrawState(chat, until = chat.length) {
                 ? record.narrative.injected !== false && (roll.reason === 'selected' || roll.reason === 'persistent')
                 : !roll.skipped && !roll.error;
             if (!consumed) continue;
-            const history = historyFor(roll.ruleId);
-            if (roll.drawMode === 'deck') {
-                if (roll.deckReshuffled) history.drawn.clear();
-                history.drawn.add(roll.slotKey);
+            for (const id of targets(roll.ruleId)) {
+                const history = historyFor(id);
+                if (roll.drawMode === 'deck') {
+                    if (roll.deckReshuffled) history.drawn.clear();
+                    history.drawn.add(roll.slotKey);
+                }
+                if (roll.onceTriggered) history.once.add(roll.slotKey);
             }
-            if (roll.onceTriggered) history.once.add(roll.slotKey);
         }
         // Apply controls after this message's draws, before the following turn.
         for (const anchor of extra?.[RESET_KEY] ?? []) {
             if (anchor.swipe !== String(message.swipe_id ?? 0)) continue;
-            const history = historyFor(anchor.ruleId);
-            if (anchor.kind === 'deck') history.drawn.clear();
-            if (anchor.kind === 'once') history.once.clear();
+            for (const id of targets(anchor.ruleId)) {
+                const history = historyFor(id);
+                if (anchor.kind === 'deck') history.drawn.clear();
+                if (anchor.kind === 'once') history.once.clear();
+            }
         }
     }
     return byRule;

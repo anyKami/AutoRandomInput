@@ -155,6 +155,7 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
     output.textContent = '';
     const backup = JSON.stringify(ctx.extensionSettings[SETTINGS_KEY]);
     const originalChat = ctx.chat;
+    const originalMetadata = ctx.chatMetadata;
     const originalRandom = Math.random;
     const originalRecall = document.getElementById('preview-recall').checked;
     const query = selector => document.querySelector(selector);
@@ -165,7 +166,8 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
     };
     const check = (name, condition) => { if (!condition) throw new Error(name); output.textContent += `PASS ${name}\n`; };
     try {
-        ctx.chat = [];
+        ctx.chat = []; ctx.chatMetadata = {};
+        await ctx.eventSource.emit('chat');
         set('#preview-recall', false);
         ctx.extensionSettings[SETTINGS_KEY] = normalizeSettings();
         document.getElementById('preview-chat').replaceChildren();
@@ -181,8 +183,11 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         check('大事记空分支可预览并选择导出格式', query('.ari-chronicle-preview').readOnly && !!storyButton('下载 .md 文件'));
         storyButton('返回剧情').click(); storyButton('剧情设置').click();
         check('剧情设置包含动态张力', !!query('[aria-label^="启用动态张力曲线"]'));
+        set('[aria-label="内置弧线模板"]','mystery');
+        storyButton('载入选中模板').click();
+        check('推理模板载入五幕，支持编辑和神谕定制', query('#ari-narrative-panel').querySelectorAll('.ari-arc-beat').length === 5 && !!storyButton('✦ 神谕定制专属弧线'));
         query('#ari-tab-settings').click();
-        check('自动生成包含换场开关', !!query('#ari-auto-oracle-scene'));
+        check('没有聊天时无法单次生成', query('#ari-auto-oracle-regenerate').disabled);
         query('#ari-tab-random').click();
         set('#ari-sides', '10');
         set('#ari-command-9', '隐藏槽位保留验证', 'input');
@@ -219,6 +224,20 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         check('投掷结果紧跟各自命令', first.mes.includes('剧情命令 $&\n> （投掷结果：d6 = 6）') && first.mes.includes('情绪命令\n> （投掷结果：d4 = 1）'));
         check('可见模式显示选中的命令', query('#preview-message-0 .preview-rendered').textContent.includes('剧情命令 $&'));
         check('结果面板列出每套骰子的结果', query('#ari-last-rolls').children.length === 2);
+        query('#ari-tab-settings').click();
+        check('聊天内可以在关闭状态配置或单次生成', !query('#ari-auto-oracle-form').hidden && !query('#ari-auto-oracle-regenerate').disabled);
+        set('#ari-auto-oracle-trigger-mode','deck');
+        check('余量补货联动牌库模式并显示阈值', query('#ari-auto-oracle-draw-mode').value === 'deck' && !query('#ari-auto-oracle-deck-options').hidden);
+        set('#ari-auto-oracle-start-mode','wait');
+        set('#ari-auto-oracle-enabled',true);
+        check('选择等待后直接开启', query('#ari-auto-oracle-enabled').checked && !query('#ari-auto-oracle-regenerate').disabled);
+        set('#ari-auto-oracle-enabled',false);
+        set('#ari-auto-oracle-trigger-mode','floor');
+        query('#ari-tab-skills').click();
+        set('#ari-skills-show-mechanics', true);
+        check('技能页可为当前聊天开启明骰叙事', ctx.chatMetadata.auto_random_input_narrative?.showMechanics === true);
+        set('#ari-skills-show-mechanics', false);
+        query('#ari-tab-random').click();
         Math.random = () => 0;
         set('#ari-stealth', true);
         set('#ari-include-result', false);
@@ -273,7 +292,9 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         query('#preview-recall').checked = originalRecall;
         query('#preview-recall-input').hidden = true;
         ctx.extensionSettings[SETTINGS_KEY] = JSON.parse(backup);
-        ctx.chat = originalChat;
+        ctx.chat = originalChat; ctx.chatMetadata = originalMetadata;
+        ctx.saveMetadataDebounced();
+        await ctx.eventSource.emit('chat');
         ctx.saveSettingsDebounced();
         document.getElementById('preview-chat').replaceChildren();
         ctx.chat.forEach((_, id) => renderMessage(id));

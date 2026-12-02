@@ -1,5 +1,6 @@
 import { dcSkillPrompt, passiveSkillPrompt } from './skill-prompt.js';
 import { legacySkillPrompt } from './skill-legacy.js';
+import { selectedExtra } from './draw-state.js';
 
 export const SKILL_SETTINGS_KEY = 'auto_random_input_skills';
 export const SKILL_VERSION = 2;
@@ -96,7 +97,6 @@ export function skillErrors(settings) {
     if (!SKILL_DICE.includes(settings.diceSides)) errors.push('技能骰型须为 d10、d20 或 d100。');
     const limit = settings.pointLimitMode === 'auto' ? recommendedPointLimit(settings) : settings.pointLimit;
     if (!Number.isSafeInteger(limit) || limit < 0) errors.push('总加值预算须为非负整数。');
-    else if (skillPointTotal(settings) > limit) errors.push(`技能加值合计 ${skillPointTotal(settings)} 超过总加值预算 ${limit}，请调整或随机分配。`);
     return errors;
 }
 
@@ -123,7 +123,7 @@ export function randomizeSkillModifiers(settings, random = Math.random) {
 export function requestBefore(chat, messageId) {
     for (let i = messageId - 1; i >= 0; i--) {
         if (chat[i]?.is_system) continue;
-        if (chat[i]?.is_user) return chat[i].extra?.auto_random_input?.skills?.request ?? null;
+        if (chat[i]?.is_user) return selectedExtra(chat[i])?.auto_random_input?.skills?.request ?? null;
     }
     return null;
 }
@@ -161,7 +161,7 @@ function hasSelectionRequest(chat, beforeId, settings) {
     for (let i = Math.min(beforeId, chat.length) - 1; i >= 0; i--) {
         const message = chat[i];
         if (!message?.is_user || message.is_system) continue;
-        const request = message.extra?.auto_random_input?.skills?.request;
+        const request = selectedExtra(message)?.auto_random_input?.skills?.request;
         if (request?.selectionRevision === revision || (settings.freshSelectionSkillId &&
             request?.skills?.some(skill => skill.id === settings.freshSelectionSkillId))) return true;
     }
@@ -231,7 +231,7 @@ export function createPassiveSkillCheck(settings, chat, beforeId = chat.length, 
     for (let i = Math.min(chat.length, beforeId) - 1; i >= 0; i--) {
         const message = chat[i];
         if (!message?.is_user || message.is_system) continue;
-        const check = message.extra?.auto_random_input?.passiveSkill;
+        const check = selectedExtra(message)?.auto_random_input?.passiveSkill;
         previous ??= check;
         if (check?.passed && check.injected) {
             if (elapsed < passiveCooldown) return null;

@@ -6,6 +6,8 @@ import { normalizeSettings, SETTINGS_KEY } from '../core.js';
 import { normalizeSkillGroups, SKILL_GROUPS_KEY } from '../skill-groups.js';
 import { normalizeSkillSettings, readSkillSelection, createSkillTurn, SKILL_SETTINGS_KEY } from '../skills.js';
 import { serializeConfigFile } from '../config-transfer.js';
+import { createArcFromTemplate, setArcBeat } from '../story-arc.js';
+import { NARRATIVE_KEY } from '../narrative.js';
 
 const config = () => ({ format: 'auto-random-input', formatVersion: 1,
     randomGroups: [{ name: '调查', rules: [{ name: '线索', diceSides: 100, ranges: [{ range: '1-14', command: '留意环境线索，不反转检定结果。' }, { range: '50', command: '' }] }] }],
@@ -27,6 +29,43 @@ function fixture(run = async () => JSON.stringify(config())) {
     return { ctx, api, host, service: createOracleService(() => ctx, skills, host), setReady: r => { ready = r; },
         counts: () => ({ settingsSaves, metadataSaves, resets }) };
 }
+
+test('arc generation validates the edited preview and applies only to the originating chat, without MVU', async () => {
+    const value = {format:'auto-random-input-arc', formatVersion:1, arc:createArcFromTemplate('dungeon')};
+    const h = fixture(async () => JSON.stringify(value));
+    h.setReady(false);
+    const draft = await h.service.generate('arc', {}, '考古探索');
+    assert.equal(draft.error, undefined);
+    assert.match(draft.messages[0].content,/auto-random-input-arc/);
+    assert.match(draft.messages[1].content,/考古探索/);
+    draft.value.arc.beats[0].tensionMax = -1;
+    assert.throws(() => h.service.apply(draft.value), /张力/);
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY], undefined);
+    draft.value.arc.beats[0].tensionMax = 50;
+    draft.value.arc.name = '考古队';
+    h.service.apply(draft.value,{enableArc:true});
+    const saved = h.ctx.chatMetadata[NARRATIVE_KEY];
+    assert.equal(saved.arc.name,'考古队'); assert.ok(saved.enabled && saved.arcEnabled);
+    assert.deepEqual(h.counts(),{settingsSaves:0, metadataSaves:1, resets:0});
+    assert.equal(h.service.valid(),false);
+    const bad = fixture(async () => JSON.stringify({...value, arc:{...value.arc,beats:[]}}));
+    const invalid = await bad.service.generate('arc',{});
+    assert.match(invalid.error,/幕/);
+    assert.throws(() => bad.service.apply(invalid.value),/幕/);
+    const short = fixture(async () => JSON.stringify({...value, arc:{...value.arc,beats:value.arc.beats.slice(0,2)}}));
+    const wrongCount = await short.service.generate('arc',{});
+    assert.equal(wrongCount.error, undefined);
+    assert.equal(short.service.apply(wrongCount.value).arc.beats.length, 2);
+});
+
+test('random Oracle requests include the current beat and next beat from the selected swipe', async () => {
+    const h = fixture(async () => JSON.stringify({...config(),skillGroups:[]}));
+    const arc = createArcFromTemplate('mystery');
+    h.ctx.chatMetadata[NARRATIVE_KEY] = {enabled:true, arcEnabled:true, arc};
+    setArcBeat(h.ctx.chat, 1, arc.beats[1].title, arc);
+    const draft = await h.service.generate('random',{});
+    for (const word of [arc.beats[1].tone, arc.beats[1].title, arc.beats[2].title, '30～55','clue']) assert.ok(draft.messages[1].content.includes(word),word);
+});
 
 test('oracle defaults and persisted settings whitelist do not silently accept invalid types or ranges', () => {
     const defaults = normalizeOracleSettings();
@@ -61,7 +100,7 @@ test('capability detection supports late readiness and never includes credential
     assert.equal(oracleCapabilities(null).ready, false);
     const h = fixture(); assert.equal(oracleCapabilities(h.api).ready, true);
     assert.ok(!JSON.stringify(oracleCapabilities(h.api)).includes('never expose'));
-    delete h.api.context.buildWorldInfo; assert.equal(oracleCapabilities(h.api).ready, false);
+    delete h.api.context.buildWorldInfo; assert.equal(oracleCapabilities(h.api).ready, true);
     h.api.isCompatible = () => { throw new Error('broken dependency'); };
     assert.equal(oracleCapabilities(h.api).ready, false);
 });
@@ -83,7 +122,6 @@ for (const [name, mutate, options] of [
     ['overlap', x => x.randomGroups[0].rules[0].ranges.push({ range: '14-20', command: 'x' }), {}],
     ['duplicate skill', x => { x.skillGroups[0].skills[1].name = '调查'; }, {}],
     ['out of range', x => { x.skillGroups[0].skills[1].modifier = -5; }, {}],
-    ['over budget', x => { x.skillGroups[0].skills[1].modifier = 0; }, {}],
 ]) test(`reject ${name} without normalizing away the mistake`, () => {
     const data = config(); mutate(data); const before = JSON.stringify(data);
     assert.throws(() => validateGeneratedConfig(data, 'both', options)); assert.equal(JSON.stringify(data), before);
@@ -164,13 +202,24 @@ test('one model call generates both types; preview is isolated, applying creates
     assert.equal(JSON.stringify(h.ctx.chat), chat); assert.deepEqual(h.counts(), { settingsSaves: 1, metadataSaves: 1, resets: 1 });
     assert.throws(() => h.service.apply(draft.value), /已经保存/);
 });
-test('MVU unavailable permits library-only save and never activates or loads a sheet', async () => {
+test('library-only save never activates or loads a sheet', async () => {
     const h = fixture(); h.setReady(false); const before = JSON.stringify(h.ctx.chatMetadata);
     const draft = await h.service.generate('both', {});
-    assert.throws(() => h.service.apply(draft.value, { enableSkills: true }), /MVU/);
-    assert.equal(h.ctx.extensionSettings[SKILL_GROUPS_KEY].groups.length, 0);
     h.service.apply(draft.value, { saveOnly: true, enableSkills: true, enableRandom: true });
     assert.equal(JSON.stringify(h.ctx.chatMetadata), before); assert.equal(h.ctx.extensionSettings[SETTINGS_KEY].enabled, false);
+});
+for (const [applyRandom, loadSkills] of [[true,false],[false,true],[true,true]]) test(`mixed preview independently selects round configuration without MVU (${applyRandom},${loadSkills})`, async () => {
+    const h = fixture(); h.setReady(false);
+    const oldGroup = h.ctx.extensionSettings[SETTINGS_KEY].activeGroupId;
+    const draft = await h.service.generate('both', {ruleCount: 2, skillCount: 5});
+    assert.equal(draft.error, undefined);
+    draft.value.skillGroups[0].skills[0].modifier = 15;
+    const added = h.service.apply(draft.value, {applyRandom, loadSkills, enableRandom:true, enableSkills:true});
+    assert.equal(h.ctx.extensionSettings[SETTINGS_KEY].activeGroupId, applyRandom ? added.randomGroups[0].id : oldGroup);
+    assert.equal(h.ctx.extensionSettings[SETTINGS_KEY].enabled, applyRandom);
+    assert.equal(h.ctx.chatMetadata[SKILL_SETTINGS_KEY].enabled, loadSkills);
+    if (loadSkills) assert.equal(h.ctx.chatMetadata[SKILL_SETTINGS_KEY].skills[0].modifier, 15);
+    assert.equal(added.skillGroups.length, 1); assert.equal(added.randomGroups.length, 1);
 });
 test('explicit enable flags are independent; random config works without MVU', async () => {
     const data = config(); data.skillGroups = []; const h = fixture(async () => JSON.stringify(data)); h.setReady(false);
@@ -240,13 +289,47 @@ test('bad output and invalid edited drafts cannot partially mutate either librar
     assert.equal(h.counts().settingsSaves, 1);
 });
 for (const [name, change] of [
-    ['chat', h => { h.ctx.chatId = 'b'; }], ['same id new instance', h => { h.ctx.chat = structuredClone(h.ctx.chat); }],
+    ['same id new instance', h => { h.ctx.chat = structuredClone(h.ctx.chat); }],
     ['swipe', h => { h.ctx.chat[0].swipe_id = 1; }], ['edited source', h => { h.ctx.chat[0].mes += ' changed'; }],
     ['delete', h => { h.ctx.chat.pop(); }], ['new turn', h => { h.ctx.chat.push({ mes: 'next' }); }],
-]) test(`${name} invalidates preview before apply`, async () => {
+]) test(`${name} preserves player edits before apply`, async () => {
     const h = fixture(); const draft = await h.service.generate('both', {}); change(h);
-    assert.equal(h.service.valid(), false); assert.throws(() => h.service.apply(draft.value));
-    assert.equal(h.counts().settingsSaves, 0);
+    draft.value.skillGroups[0].name = '玩家修改';
+    assert.equal(h.service.valid(), true); assert.equal(h.service.apply(draft.value).skillGroups[0].name, '玩家修改');
+});
+test('chat switch prevents applying into the other chat, and a new draft there preserves the original edits', async () => {
+    const h = fixture();
+    h.ctx.chatMetadata.integrity = 'copied metadata';
+    const a = await h.service.generate('both', {}); a.value.skillGroups[0].name = '原聊天草稿';
+    h.ctx.chatId = 'b';
+    assert.throws(() => h.service.apply(a.value)); assert.equal(h.counts().settingsSaves, 0);
+    const b = await h.service.generate('both', {}); b.value.skillGroups[0].name = '另一聊天草稿';
+    h.ctx.chatId = 'a'; h.ctx.chatMetadata = {integrity:'copied metadata'};
+    const restored = h.service.resume('both');
+    assert.equal(h.service.apply(restored.value).skillGroups[0].name, '原聊天草稿');
+    h.ctx.chatId = 'b'; assert.equal(h.service.resume('both').value.skillGroups[0].name, '另一聊天草稿');
+});
+test('a replacement chat reusing the original filename cannot apply its pending preview', async () => {
+    const h = fixture(); h.ctx.chatMetadata.integrity = 'original-chat';
+    const draft = await h.service.generate('both', {});
+    h.ctx.chatMetadata = {integrity:'different-chat'};
+    assert.throws(() => h.service.apply(draft.value)); assert.equal(h.counts().settingsSaves, 0);
+});
+test('same-chat regenerate cancellation recovers the prior edited draft exactly once', async () => {
+    const h = fixture();
+    const original = await h.service.generate('both', {});
+    original.value.randomGroups[0].name = '手改';
+    let finish, started;
+    const wait = new Promise(resolve => { started = resolve; });
+    h.api.run = () => new Promise(resolve => { finish = resolve; started(); });
+    const pending = h.service.generate('both', {});
+    await wait;
+    assert.equal(h.service.valid(), false);
+    h.service.cancel(); await assert.rejects(pending, /取消/);
+    finish(JSON.stringify(config())); await new Promise(setImmediate);
+    const draft = h.service.resume('both');
+    const saved = h.service.apply(draft.value); assert.equal(saved.randomGroups[0].name, '手改');
+    assert.throws(() => h.service.apply(draft.value)); assert.equal(h.counts().settingsSaves, 1);
 });
 test('streaming progress skips historical text and stops after the chat changes', async () => {
     const progress = [];
@@ -261,18 +344,18 @@ test('streaming progress skips historical text and stops after the chat changes'
     });
     const message = h.ctx.chat[0], text = message.mes;
     Object.defineProperty(message, 'mes', { get() { if (streaming) historyReads++; return text; } });
-    await assert.rejects(h.service.generate('both', {}, '', count => progress.push(count)), /来源消息已变化/);
+    await assert.rejects(h.service.generate('both', {}, '', count => progress.push(count)), /切换聊天/);
     assert.deepEqual(progress, [1, 3]);
     assert.equal(historyReads, 0);
 });
-test('an in-place source edit during streaming prevents creating a draft', async () => {
+test('an in-place edit during streaming preserves a draft for player review', async () => {
     const h = fixture(async (_, { onDelta }) => {
         onDelta('partial');
         h.ctx.chat[0].mes += ' changed';
         return JSON.stringify(config());
     });
-    await assert.rejects(h.service.generate('both', {}), /来源消息已变化/);
-    assert.equal(h.service.draft, null);
+    assert.equal((await h.service.generate('both', {})).error, undefined);
+    assert.equal(h.service.valid(), true);
 });
 test('cancel defeats an API ignoring AbortSignal; late callbacks cannot replace a newer draft', async () => {
     let finish, invoked, delta;
@@ -307,7 +390,32 @@ test('default timeout permits a request past the old 180 seconds and aborts at 3
 test('a changed source during collection never dispatches the model request', async () => {
     let calls = 0; const h = fixture(async () => { calls++; return ''; });
     h.api.context.buildWorldInfo = async () => { h.ctx.chatId = 'other'; return 'world'; };
-    await assert.rejects(h.service.generate('both', {}), /变化/); assert.equal(calls, 0);
+    await assert.rejects(h.service.generate('both', {}), /切换聊天/); assert.equal(calls, 0);
+});
+test('custom requirements alone work with no chat messages, context readers or MVU', async () => {
+    const h = fixture(); h.ctx.chat = []; h.api.context = {}; delete h.host.Mvu;
+    const draft = await h.service.generate('both', {}, '海边钓鱼游戏');
+    assert.equal(draft.error, undefined); assert.match(draft.messages[1].content, /海边钓鱼游戏/);
+    assert.ok(draft.notes.some(x => /世界书/.test(x)));
+    assert.equal(h.service.apply(draft.value, {saveOnly:true}).skillGroups.length, 1);
+});
+test('turning off all four sources keeps narrative preferences, thread IDs and current arc out of the model request', async () => {
+    const h = fixture();
+    const arc = createArcFromTemplate('mystery');
+    h.ctx.chatMetadata[NARRATIVE_KEY] = {enabled:true, arcEnabled:true, arc, preferences:'秘密剧情偏好'};
+    const baseRevision = (await import('../narrative.js')).foldNarrative(h.ctx.chat).revision;
+    h.ctx.chat.push({is_user:true, mes:'查案', extra:{[SETTINGS_KEY]:{narrative:{
+        turnId:'turn', newThreadId:'private-thread-id', baseRevision, candidates:[],
+    }}}}, {mes:'找到蓝签。', swipe_id:0, extra:{[NARRATIVE_KEY]:{uid:'reply',swipes:{0:{report:{
+        version:1, turnId:'turn', baseRevision, uses:[], updates:[],
+        newThread:{title:'蓝签来历', cause:'发现蓝签', question:'谁留下的？', evidence:'找到蓝签。'},
+    }}}}}});
+    const off = {includeCard:false, includeTranscript:false, includeMvu:false, worldInfo:'off'};
+    const draft = await h.service.generate('both', off, '只做钓鱼规则');
+    const prompt = draft.messages.map(m => m.content).join('\n');
+    assert.match(prompt, /只做钓鱼规则/);
+    for (const hidden of ['秘密剧情偏好', 'private-thread-id', '蓝签来历', arc.beats[0].tone, '调查废弃港口', '港口侦探']) assert.ok(!prompt.includes(hidden), hidden);
+    await assert.rejects(h.service.generate('both', off), /资料/);
 });
 test('missing context or missing dependency prevents spending a model request', async () => {
     let calls = 0; const h = fixture(async () => { calls++; return ''; });
@@ -315,9 +423,9 @@ test('missing context or missing dependency prevents spending a model request', 
     h.host.StoryOracleAPI = undefined; await assert.rejects(h.service.generate('both', {}), /神谕/); assert.equal(calls, 0);
 });
 
-test('manual oracle preserves live thread conditions after applying its portable draft and refuses closed bindings', async () => {
+test('manual oracle preserves known thread conditions even when a thread is completed, and can save unresolved links', async () => {
     const { NARRATIVE_KEY, foldNarrative } = await import('../narrative.js');
-    for (const withTopLevel of [false, true]) {
+    for (const [action, status, withTopLevel] of [['pause', 'paused', false], ['complete', 'completed', false], ['complete', 'completed', true]]) {
         const generated = config();
         generated.skillGroups = [];
         const metadata = { ...(withTopLevel ? { threadId: 'thread' } : {}),
@@ -335,9 +443,17 @@ test('manual oracle preserves live thread conditions after applying its portable
         const draft = await h.service.generate('random', { randomDice: 100, ruleCount: 1 });
         assert.equal(draft.error, undefined);
         const baseline = foldNarrative(h.ctx.chat).revision;
-        entry.actions = [{ type: 'complete', threadId: 'thread', baseRevision: baseline }];
-        assert.throws(() => h.service.apply(draft.value), /剧情线|绑定/);
-        entry.actions = [];
+        entry.actions = [{ type: action, threadId: 'thread', baseRevision: baseline }];
+        assert.equal(foldNarrative(h.ctx.chat).threads.find(thread => thread.id === 'thread').status, status);
+        draft.value.randomGroups[0].rules[0].ranges[0].metadata.conditions[0].status = status;
+        metadata.conditions[0].status = status;
+        if (withTopLevel) {
+            draft.value.randomGroups[0].rules[0].ranges[0].metadata.threadId = 'missing';
+            assert.throws(() => h.service.apply(draft.value), /剧情线|绑定/);
+            const portable = h.service.apply(draft.value, {saveOnly:true}).randomGroups[0].rules[0].ranges[0].metadata;
+            assert.equal(portable.needsBinding, true); assert.equal(portable.threadId, undefined);
+            continue;
+        }
         const saved = h.service.apply(draft.value).randomGroups[0].rules[0].ranges[0].metadata;
         assert.deepEqual(saved.conditions, metadata.conditions);
         assert.equal(saved.threadId, metadata.threadId);
@@ -353,6 +469,7 @@ test('oracle accepts executable condition objects and rejects text or invalid op
         { type: 'stat', path: 'stat_data.场景.回合', op: 'gte', value: 0 },
         { type: 'label', value: '码头' },
         { type: 'thread', threadId: 'thread', status: 'active' },
+        { type: 'skill', outcome: 'critical_success', skillName: '', includePassive: true },
     ];
     row.metadata = { conditions: valid };
     assert.deepEqual(validateGeneratedConfig(data, 'random').randomGroups[0].rules[0].ranges[0].metadata.conditions, valid);
@@ -368,4 +485,11 @@ test('oracle accepts executable condition objects and rejects text or invalid op
     const instructions = oracleMessages('random', {}, '', [], { narrative: true })[0].content;
     assert.match(instructions, /不要将条件写成自然语言字符串/);
     assert.match(instructions, /自然语言适用性和下一轮行动写在指令正文/);
+    for (const narrative of [false, true]) {
+        const prompt = oracleMessages('random', {}, '生成大失败意外表', [], { narrative })[0].content;
+        const example = prompt.match(/\{"type":"skill"[^}]+\}/)?.[0];
+        assert.ok(example);
+        row.metadata = { conditions: [JSON.parse(example)] };
+        assert.doesNotThrow(() => validateGeneratedConfig(data, 'random'));
+    }
 });

@@ -1,8 +1,9 @@
 import { SKILL_FIELD, SKILL_NAMESPACE, SKILL_PATH, SKILL_SETTINGS_KEY, createPassiveSkillCheck, createSkillTurn, isObject, normalizeSkillSettings,
-    passiveSkillBlocks, readSkillSelection, requestBefore, skillBlocks, skillErrors, unwrap, validateSelection,
+    readSkillSelection, requestBefore, skillBlocks, skillErrors, unwrap, validateSelection,
     SKILL_VERSION, skillPacket } from './skills.js';
 import { NARRATIVE_KEY, REPORT_FIELD, REPORT_PATH, narrativeId, validateNarrativeReport } from './narrative.js';
 import { SKILL_REPORTS_KEY, collectSkillStatistics, reportsForSkillTurn } from './skill-stats.js';
+import { selectedExtra } from './draw-state.js';
 
 export function mvuApi(host = globalThis) {
     if (typeof host.Mvu?.getMvuData === 'function') return host.Mvu;
@@ -76,8 +77,8 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
     };
     const recent = () => {
         const ctx = getContext();
-        const index = ctx.chat.findLastIndex(message => message.is_user && !message.is_system && message.extra?.auto_random_input?.skills?.results?.length);
-        const turn = ctx.chat[index]?.extra.auto_random_input.skills;
+        const index = ctx.chat.findLastIndex(message => message.is_user && !message.is_system && selectedExtra(message)?.auto_random_input?.skills?.results?.length);
+        const turn = selectedExtra(ctx.chat[index])?.auto_random_input?.skills;
         if (!turn || turn.request.version !== SKILL_VERSION) return { turn, reports: [], issues: [] };
         const { reports, found } = reportsForSkillTurn(ctx.chat, index, legacyReport);
         return { turn, reports, issues: found ? [] : ['等待该次检定对应的 AI 回复回报采用情况。'] };
@@ -96,35 +97,37 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
             : { checks: [], issues: ['等待 MVU 初始化当前聊天变量。'] };
         return { config, ready, errors, selection, error: lastError };
     };
-    const prepare = (record, beforeId, random = Math.random) => {
+    const prepareTurn = (beforeId, random = Math.random) => {
         const ctx = getContext(), config = settings();
-        const stealth = ctx.extensionSettings.auto_random_input.stealthMode;
+        const result = {};
+        const showMechanics = ctx.chatMetadata?.[NARRATIVE_KEY]?.showMechanics === true;
         if (config.enabled) {
-            const turn = createSkillTurn(config, view(beforeId, config).selection, random);
-            const blocks = skillBlocks(turn, stealth);
-            record = { ...record, skills: turn, block: record.block + blocks.block, display: record.display + blocks.display };
+            result.skills = createSkillTurn(config, view(beforeId, config).selection, random);
+            if (showMechanics) result.skills.request.showMechanics = true;
         }
         if (config.passiveEnabled) {
-            const check = createPassiveSkillCheck(config, ctx.chat, beforeId, random);
-            if (check) check.stealth = stealth;
-            const blocks = passiveSkillBlocks(check, stealth);
-            record = { ...record, passiveSkill: check, block: record.block + blocks.block, display: record.display + blocks.display };
+            result.passiveSkill = createPassiveSkillCheck(config, ctx.chat, beforeId, random);
+            if (result.passiveSkill) {
+                result.passiveSkill.stealth = ctx.extensionSettings.auto_random_input.stealthMode;
+                if (showMechanics) result.passiveSkill.showMechanics = true;
+            }
         }
-        return record;
+        return result;
     };
     const restore = () => {
         if (!settings().enabled) return [];
         const ctx = getContext();
         const index = ctx.chat.findLastIndex(message => message.is_user && !message.is_system);
         const message = ctx.chat[index];
-        const record = message?.extra?.auto_random_input;
+        const record = selectedExtra(message)?.auto_random_input;
         // Later sends remove old injected text, but retain the immutable skill batch.
         // Returning to that round must restore its contract without rolling again.
         if (!record?.skills || record.block || message.mes.includes(record.skills.request.id)) return [];
         const blocks = skillBlocks(record.skills, ctx.extensionSettings.auto_random_input.stealthMode);
         Object.assign(record, blocks);
         message.mes += blocks.block;
-        delete message.extra.token_count;
+        delete message.extra?.token_count;
+        delete selectedExtra(message)?.token_count;
         return [index];
     };
     const parsed = (variables, commands, content) => {
@@ -217,8 +220,9 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
         const { packet, skillReportWritten, report, reportWritten, index, content, reply, uid, swipeId } = frame;
         const sameReply = !!reply && ctx.chat[index] === reply && (reply.swipe_id ?? 0) === swipeId && reply.extra?.[NARRATIVE_KEY]?.uid === uid && reply.mes === content;
         const previousUser = sameReply ? ctx.chat.slice(0, index).findLast(message => message.is_user && !message.is_system) : null;
-        const turn = previousUser?.extra?.auto_random_input?.narrative ?? null;
-        const skillTurn = previousUser?.extra?.auto_random_input?.skills ?? null;
+        const record = selectedExtra(previousUser)?.auto_random_input;
+        const turn = record?.narrative ?? null;
+        const skillTurn = record?.skills ?? null;
         const validReport = !!(reportWritten && sameReply && turn && validateNarrativeReport(report, turn, content).valid);
         if (validReport && !writePacket(variables, report, REPORT_FIELD)) lastError = 'MVU 中的随机指令工作台字段不是对象，未覆盖原值。';
         if (sameReply) {
@@ -271,7 +275,7 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
     events.on('mag_before_message_update', beforeWrite);
     const chatChanged = getContext().eventTypes?.CHAT_CHANGED;
     if (chatChanged) events.on(chatChanged, () => { frames = new WeakMap(); legacyReportCache = new WeakMap(); });
-    return { settings, view, prepare, restore, recent, legacyReport,
+    return { settings, view, prepareTurn, restore, recent, legacyReport,
         statistics: () => collectSkillStatistics(getContext().chat, legacyReport),
         revision: () => {
             const { migrationSnapshot, ...config } = settings();

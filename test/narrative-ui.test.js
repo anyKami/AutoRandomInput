@@ -79,12 +79,26 @@ function metadataFixture(t, metadata, threads) {
     };
 }
 
+test('the metadata editor saves the outcome, optional skill name and passive opt-in', t => {
+    const h = metadataFixture(t, { conditions: [{ type: 'label', value: '港口' }] }, []);
+    assert.ok(h.field('条件 1 类型').children.some(option => option.value === 'skill'));
+    h.edit('条件 1 类型', 'skill');
+    h.edit('条件 1 检定结果', 'failure');
+    const name = h.field('条件 1 留空匹配任意技能');
+    name.value = '侦查'; name.dispatchEvent(new Event('input'));
+    const passive = h.field('条件 1 包含被动暗骰');
+    passive.checked = true; passive.dispatchEvent(new Event('change'));
+    h.reopen();
+    assert.deepEqual(h.saved().conditions, [{ type: 'skill', outcome: 'failure', skillName: '侦查', includePassive: true }]);
+    assert.equal(h.field('条件 1 包含被动暗骰').checked, true);
+});
+
 for (const status of ['paused', 'completed']) for (const topFirst of [true, false]) {
     test(`imported ${status} condition can be rebound without adding an active-thread link (${topFirst ? 'association first' : 'condition first'})`, t => {
         const source = createGroup('仅有剧情线条件');
         const rule = source.rules[0]; rule.diceSides = 1; rule.commands[0] = '按条件描写后续气氛';
         rule.commandMetadata[0] = { effect: 'detail', conditions: [{ type: 'thread', threadId: 'old-thread', status }] };
-        const settings = normalizeSettings();
+        const settings = normalizeSettings({enabled:true});
         const imported = importConfigBundle(parseConfigFile(serializeConfigFile([source])), settings, { groups: [] }).randomGroups[0];
         const threads = [{ id: 'current-thread', title: '当前剧情线', status, cause: '起因', question: '问题', facts: [] }];
         const h = metadataFixture(t, imported.rules[0].commandMetadata[0], threads);
@@ -181,12 +195,45 @@ function panelFixture(t) {
         cfg: () => ctx.chatMetadata[NARRATIVE_KEY], setConfig: values => { ctx.chatMetadata[NARRATIVE_KEY] = values; api.refresh(); }, changeSpeaker: () => { ctx.characterId++; api.refresh(); }, swap: () => { ctx = {...ctx,chatId:'chat-b',chatMetadata:{}}; api.refresh(); }};
 }
 
-test('settings bind distinct groups and limits without editing the library or starting generation', t => {
+test('story settings load, edit and bind a beat; changing beats updates the progress card and journal', t => {
+    const h = panelFixture(t);
+    h.setConfig({enabled:true});
+    h.action('剧情设置');
+    h.set('内置弧线模板','mystery');
+    h.action('载入选中模板');
+    const enabled = h.field('启用剧作弧线（按幕次自动调节基调、张力与主题）');
+    enabled.checked = true; enabled.dispatchEvent(new Event('change'));
+    h.set('导演基调','让一处指纹留下可验证的破绽','input');
+    h.set('本幕场景组','B');
+    h.action('保存弧线修改');
+    assert.equal(h.cfg().arc.beats[0].sceneGroupId,'B');
+    h.action('返回剧情');
+    assert.ok(h.panel.all(node => node.textContent === '让一处指纹留下可验证的破绽').length);
+    h.action('下一幕');
+    assert.equal(h.saved(),2, 'starting the arc and changing beat both persist an anchor');
+    assert.ok(h.panel.all(node => node.attrs?.['aria-current'] === 'step' && node.textContent.includes('现场勘查')).length);
+    h.action('📜 导出冒险大事记'); assert.match(h.field('Markdown 预览').value,/剧作幕次.*现场勘查/);
+});
+
+test('the beat editor offers the long group, saves it as an override and shows it on the progress card', t => {
+    const h = panelFixture(t);
+    h.setConfig({enabled:true,arcEnabled:true,longGroupId:'A',sceneGroupId:'B',sceneRevision:'current',sceneGroupRevision:'current'});
+    h.action('剧情设置');
+    h.action('载入选中模板');
+    assert.ok(h.field('本幕场景组').children.some(option => option.value === 'A' && option.text === 'A'));
+    h.set('本幕场景组','A');
+    h.action('保存弧线修改');
+    assert.equal(h.cfg().arc.beats[0].sceneGroupId,'A');
+    h.action('返回剧情');
+    assert.ok(h.panel.all(node => node.textContent?.startsWith('本幕已进行') && node.textContent.endsWith(' · A')).length);
+});
+
+test('settings allow shared or distinct groups and limits without editing the library or starting generation', t => {
     const h = panelFixture(t), original = structuredClone(h.store);
     h.action('剧情设置');
     h.set('平时使用的随机指令','A');
     h.set('当前场景追加的随机指令（可选）','A');
-    assert.equal(h.cfg().sceneGroupId, null);
+    assert.equal(h.cfg().sceneGroupId, 'A');
     h.set('当前场景追加的随机指令（可选）','B');
     assert.equal(h.cfg().sceneGroupId, 'B');
     assert.ok(h.panel.all(node => node.textContent === '当前选择：完整场景配置组名称·隔离验证').length);
@@ -246,6 +293,37 @@ test('correction keeps focus, draft and expansion across refresh and resets them
     assert.equal(expanded().open,false);
     assert.equal(h.field('纠正后的内容').value,'');
     assert.equal(h.cfg(),undefined);
+});
+
+test('chat capacity, cooldown, duplicate and mechanics controls persist, and a paused line uses the limit at resume', t => {
+    const h = panelFixture(t), hasText = text => h.panel.all(node => node.textContent?.includes(text)).length > 0;
+    h.action('暂停');
+    h.action('剧情设置');
+    h.set('活跃故事线上限','0');
+    h.set('剧情推动指令上限','');
+    h.set('氛围描写指令上限','12');
+    h.set('主题冷却轮数','0');
+    for (const [label,value] of [['每轮同一主题只选一条',false],['每轮同一故事线只选一条',false],['允许正文写出骰点、DC、故事线状态和幕次术语',true]]) {
+        const input = h.field(label);
+        assert.ok(input,label); input.checked = value; input.dispatchEvent(new Event('change'));
+    }
+    assert.equal(h.cfg().eventBudget,null);
+    assert.equal(h.cfg().detailBudget,12);
+    assert.equal(h.cfg().topicCooldownTurns,0);
+    assert.equal(h.cfg().dedupeTopics,false);
+    assert.equal(h.cfg().dedupeThreads,false);
+    assert.equal(h.cfg().showMechanics,true);
+    h.action('返回剧情');
+    assert.ok(hasText('剧情推动不限'));
+    h.action('恢复');
+    assert.equal(foldNarrative(h.chat).threads[0].status,'paused');
+    h.action('剧情设置'); h.set('活跃故事线上限',''); h.action('返回剧情'); h.action('恢复');
+    assert.equal(foldNarrative(h.chat).threads[0].status,'active');
+    assert.ok(hasText('活跃故事（1/不限）'));
+    const actions = h.chat.at(-1).extra[NARRATIVE_KEY].swipes[0].actions;
+    assert.equal(actions.at(-1).activeThreadLimit,null);
+    h.setConfig({activeThreadLimit:0});
+    assert.ok(hasText('活跃故事（1/0）'));
 });
 
 test('the last-turn display uses only current valid reports, keeps candidate IDs private and deduplicates statuses', t => {

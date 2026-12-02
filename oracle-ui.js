@@ -1,14 +1,18 @@
 import { DICE_SIDES, SETTINGS_KEY, validateCommandRanges } from './core.js';
 import { SKILL_GROUPS_KEY } from './skill-groups.js';
-import { ORACLE_FIELDS, ORACLE_SETTINGS_KEY, validateGeneratedConfig } from './oracle-config.js';
+import { ORACLE_FIELDS, ORACLE_SETTINGS_KEY, parseOracleReply, validateOracleDraft } from './oracle-config.js';
 import { previewConfigImport } from './config-transfer.js';
 import { mountOracleFields } from './oracle-forms.js';
+import { mountArcEditor } from './story-arc-editor.js';
 
 export function mountOracleUI(dialog, getContext, service, skillService, onApply) {
     const $ = s => dialog.querySelector(s);
     const panel = $('#ari-oracle-panel'), editor = $('#ari-oracle-preview');
     const fields = mountOracleFields($('#ari-oracle-constraints'), 'ari-once', ORACLE_FIELDS.filter(f => f.constraint));
-    let options, value, ticket = 0, returnTab = 'random', summaries = [];
+    const tabs = ['random', 'narrative', 'skills', 'settings'];
+    const choices = { 'select-random': true, 'load-skills': true, 'enable-random': false, 'enable-skills': false, 'enable-arc': false };
+    const json = $('#ari-oracle-json');
+    let options, value, shown, owner, ticket = 0, returnTab = 'random', returnFocus, summaries = [];
     const status = (text, error = false) => { $('#ari-oracle-status').textContent = text; $('#ari-oracle-status').dataset.error = String(error); };
     const node = (tag, text, className) => {
         const el = document.createElement(tag); if (text !== undefined) el.textContent = text;
@@ -24,42 +28,72 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         el.addEventListener(choices ? 'change' : 'input', () => {
             object[key] = choices ? choices.find(([id]) => String(id) === el.value)?.[0] : number
                 ? (el.value.trim() ? Number(el.value) : null) : el.value;
-            if (rerender) renderPreview(); else validate();
+            formEdited(rerender);
         });
         label.append(el); parent.append(label); return el;
     }
     function action(parent, label, fn) {
         const btn = node('button', label); btn.type = 'button';
-        btn.addEventListener('click', () => { fn(); renderPreview(); }); parent.append(btn);
+        btn.addEventListener('click', () => { fn(); formEdited(true); }); parent.append(btn);
+    }
+    function formEdited(redraw = false) {
+        delete shown.jsonText; delete shown.error;
+        if (redraw) renderPreview(); else validate();
     }
     function validate() {
         for (const update of summaries) update();
         let ok = false;
-        const hasSkills = $('#ari-oracle-target').value !== 'random';
-        const ready = skillService.view().ready;
-        $('#ari-oracle-enable-random-label').hidden = $('#ari-oracle-target').value === 'skills';
+        const target = $('#ari-oracle-target').value, arc = target === 'arc';
+        const hasSkills = target === 'skills' || target === 'both';
+        const both = target === 'both';
+        const selectRandom = !both || $('#ari-oracle-select-random').checked;
+        const loadSkills = !both || $('#ari-oracle-load-skills').checked;
+        $('#ari-oracle-select-random-label').hidden = !both;
+        $('#ari-oracle-load-skills-label').hidden = !both;
+        $('#ari-oracle-enable-random').disabled = !selectRandom;
+        $('#ari-oracle-enable-skills').disabled = !loadSkills;
+        $('#ari-oracle-enable-random-label').hidden = target !== 'random' && target !== 'both';
         $('#ari-oracle-enable-skills-label').hidden = !hasSkills;
-        $('#ari-oracle-enable-skills').disabled = !ready;
-        $('#ari-oracle-apply-note').textContent = hasSkills ? ready
-            ? '保存并应用将载入新的聊天技能表，旧表待检定项失效，历史骰点保留。'
-            : 'MVU 尚未就绪：本次可保存到组库，待 MVU 初始化后再载入并启用。' : '保存并应用将切换当前随机指令组。';
+        $('#ari-oracle-enable-arc-label').hidden = !arc;
+        $('#ari-oracle-constraint-section').hidden = arc;
+        $('#ari-oracle-save-only').hidden = arc;
+        $('#ari-oracle-apply').textContent = arc ? '应用到当前聊天' : '保存并应用';
+        $('#ari-oracle-apply-note').textContent = arc ? '应用将替换当前聊天的剧作弧线，从第一幕开始。' : [
+            both ? '两组都会保存，勾选要用于当前聊天的部分。' : '',
+            hasSkills && loadSkills ? '无 MVU 也可载入技能表，历史骰点保留。' : '',
+            target === 'random' ? '保存并应用将选用新的随机指令组。' : '',
+        ].filter(Boolean).join(' ');
+        $('#ari-oracle-json-section').hidden = !shown;
+        const jsonText = shown?.jsonText ?? (value === undefined ? shown?.raw ?? '' : JSON.stringify(value, null, 2));
+        if (json.value !== jsonText) json.value = jsonText;
         try {
-            if (!value || !service.valid()) throw new Error('');
-            const bundle = validateGeneratedConfig(value, service.draft.target, service.draft.options);
-            const ctx = getContext();
-            const preview = previewConfigImport(bundle, ctx.extensionSettings[SETTINGS_KEY].groups, ctx.extensionSettings[SKILL_GROUPS_KEY].groups);
-            $('#ari-oracle-validation').textContent = '校验通过，将保存为：' + [...preview.randomGroups, ...preview.skillGroups].map(g => g.name).join('、');
+            if (!shown || shown !== service.draft || !service.valid()) throw new Error('');
+            if (value === undefined) throw new Error(shown.error || '请在草稿 JSON 中填写完整配置。');
+            const bundle = validateOracleDraft(value, shown.target);
+            if (arc) $('#ari-oracle-validation').textContent = `校验通过，${bundle.arc.name}共 ${bundle.arc.beats.length} 幕。`;
+            else {
+                const settings = getContext().extensionSettings;
+                const preview = previewConfigImport(bundle, settings[SETTINGS_KEY].groups, settings[SKILL_GROUPS_KEY].groups);
+                $('#ari-oracle-validation').textContent = '校验通过，将保存为：' + [...preview.randomGroups, ...preview.skillGroups].map(g => g.name).join('、');
+            }
             $('#ari-oracle-validation').dataset.error = 'false'; ok = true;
         } catch (error) { $('#ari-oracle-validation').textContent = error.message; $('#ari-oracle-validation').dataset.error = 'true'; }
-        $('#ari-oracle-apply').disabled = !ok || (hasSkills && !ready);
+        $('#ari-oracle-apply').disabled = !ok || (both && !selectRandom && !loadSkills) || (!getContext().chatId && !getContext().chat?.length);
         $('#ari-oracle-save-only').disabled = !ok;
     }
     function renderPreview() {
         editor.replaceChildren(); summaries = [];
         if (!value || typeof value !== 'object' || Array.isArray(value)) { validate(); return; }
         try {
+            if ($('#ari-oracle-target').value === 'arc') {
+                if (value.arc && typeof value.arc === 'object' && !Array.isArray(value.arc)) {
+                    mountArcEditor(editor, value.arc, getContext().extensionSettings[SETTINGS_KEY].groups, formEdited);
+                }
+                validate();
+                return;
+            }
             for (const group of (value.randomGroups ?? [])) {
-                if (!group || !Array.isArray(group.rules) || group.rules.length > 10) throw new Error('无法预览随机指令结构，请重新生成。');
+                if (!group || !Array.isArray(group.rules)) throw new Error('请在草稿 JSON 中修正随机指令结构。');
                 const card = node('section', undefined, 'ari-transfer-card'); editor.append(card);
                 card.append(node('h4', '随机指令组')); input(card, '随机组名称', group, 'name');
                 for (const [ri, rule] of group.rules.entries()) {
@@ -67,7 +101,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                     if (rule.commands === undefined) rule.commands = [];
                     if (rule.ranges === undefined) rule.ranges = [];
                     if (!Array.isArray(rule.commands) || !Array.isArray(rule.ranges)) throw new Error('命令与范围须为数组。');
-                    if (rule.ranges.length > 100 || rule.commands.length > 20) throw new Error('指令行数过多，请重新生成。');
+                    if (rule.commands.length > 20) throw new Error('请在草稿 JSON 中修正普通骰子指令行数。');
                     const box = node('fieldset'); box.append(node('legend', `骰子指令 ${ri + 1}`)); card.append(box);
                     input(box, '指令名称', rule, 'name');
                     input(box, '骰型', rule, 'diceSides', { choices: DICE_SIDES.map(n => [n, `d${n}`]), rerender: true });
@@ -91,7 +125,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                 action(card, '＋ 添加骰子指令', () => group.rules.push({ name: '新指令', enabled: true, diceSides: 6, commands: [], ranges: [] }));
             }
             for (const group of (value.skillGroups ?? [])) {
-                if (!group || !Array.isArray(group.skills) || group.skills.length > 50) throw new Error('无法预览技能结构，请重新生成。');
+                if (!group || !Array.isArray(group.skills)) throw new Error('请在草稿 JSON 中修正技能结构。');
                 const card = node('section', undefined, 'ari-transfer-card'); editor.append(card); card.append(node('h4', '技能配置组'));
                 input(card, '技能组名称', group, 'name');
                 input(card, '统一骰型', group, 'diceSides', { choices: [10, 20, 100].map(n => [n, `d${n}`]), rerender: true });
@@ -112,75 +146,122 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                 }
                 action(card, '＋ 添加技能', () => group.skills.push({ name: '', modifier: Math.round(group.diceSides * 3 / 20) }));
             }
-        } catch (error) { editor.replaceChildren(node('p', error.message)); }
+        } catch (error) { summaries = []; editor.replaceChildren(node('p', error.message)); }
         validate();
     }
     function refreshCaps() {
         const caps = service.capabilities();
-        $('#ari-oracle-generate').disabled = service.busy || !caps.ready || !getContext().chat?.length;
+        $('#ari-oracle-generate').disabled = service.busy || !caps.ready;
+        $('#ari-oracle-cancel').disabled = !service.generating;
         $('#ari-oracle-capability').textContent = service.busy ? '神谕请求进行中，请等待完成后再生成。'
             : caps.ready ? `使用故事神谕 · ${caps.connection}` : '请先启用故事神谕并配置模型连接，可在设置页重新检测。';
     }
     function clearDraft() {
-        value = undefined; summaries = []; editor.replaceChildren(); $('#ari-oracle-raw').textContent = '';
+        shown = undefined; value = undefined; summaries = []; editor.replaceChildren(); $('#ari-oracle-raw').textContent = '';
         $('#ari-oracle-request').textContent = '';
         $('#ari-oracle-notes').textContent = ''; $('#ari-oracle-validation').textContent = ''; validate();
+    }
+    function showDraft(draft) {
+        if (!draft) { clearDraft(); return; }
+        shown = draft; value = draft.value;
+        draft.choices = Object.fromEntries(Object.keys(choices).map(id => [id, $('#ari-oracle-' + id).checked]));
+        $('#ari-oracle-raw').textContent = draft.raw;
+        $('#ari-oracle-request').textContent = draft.messages.map(m => `${m.role}\n${m.content}`).join('\n\n');
+        $('#ari-oracle-notes').textContent = draft.notes.join('\n');
+        renderPreview();
+        if (draft.error && value === undefined) $('#ari-oracle-json-section').open = true;
+    }
+    function restore(message = '', keepInput = false) {
+        owner = service.currentOwner();
+        const draft = service.resume($('#ari-oracle-target').value);
+        if (draft || !keepInput) {
+            $('#ari-oracle-requirements').value = draft?.requirements ?? '';
+            options = draft?.options ?? { ...getContext().extensionSettings[ORACLE_SETTINGS_KEY] };
+            fields.fill(options);
+        }
+        for (const [id, initial] of Object.entries(choices)) $('#ari-oracle-' + id).checked = draft?.choices?.[id] ?? initial;
+        showDraft(draft);
+        status(draft ? '已恢复当前聊天的草稿。' : message);
+    }
+    json.addEventListener('input', () => {
+        if (!shown || !service.valid()) return;
+        shown.jsonText = json.value;
+        try { value = parseOracleReply(json.value); delete shown.error; }
+        catch (error) { value = undefined; shown.error = error.message; }
+        shown.value = value; renderPreview();
+    });
+    for (const id of Object.keys(choices)) {
+        const control = $('#ari-oracle-' + id);
+        control.addEventListener('change', () => {
+            if (shown) (shown.choices ??= {})[id] = control.checked;
+            validate();
+        });
     }
     function close(focus = true) {
         ticket++; service.cancel(); panel.hidden = true; clearDraft();
         $('.ari-tabs').hidden = false; $('#ari-transfer-toggle').disabled = false;
-        for (const name of ['random', 'skills', 'settings']) $(`#ari-${name}-panel`).hidden = $(`#ari-tab-${name}`).getAttribute('aria-selected') !== 'true';
-        if (focus) $(`#ari-generate-${returnTab}`)?.focus();
+        for (const name of tabs) $(`#ari-${name}-panel`).hidden = $(`#ari-tab-${name}`).getAttribute('aria-selected') !== 'true';
+        if (focus) (returnFocus?.isConnected ? returnFocus : $(`#ari-tab-${returnTab}`))?.focus();
     }
-    for (const name of ['random', 'skills']) $(`#ari-generate-${name}`).addEventListener('click', () => {
-        returnTab = name; options = { ...getContext().extensionSettings[ORACLE_SETTINGS_KEY] }; fields.fill(options);
-        $('#ari-oracle-target').value = name; $('#ari-oracle-requirements').value = '';
-        $('#ari-oracle-enable-random').checked = false; $('#ari-oracle-enable-skills').checked = false;
-        service.cancel(); clearDraft(); status();
+    function open(target, origin) {
+        returnTab = origin; returnFocus = document.activeElement;
+        $('#ari-oracle-target').value = target;
+        service.cancel(); restore();
         $('.ari-tabs').hidden = true; $('#ari-transfer-toggle').disabled = true;
-        for (const tab of ['random', 'skills', 'settings']) $(`#ari-${tab}-panel`).hidden = true;
+        for (const tab of tabs) $(`#ari-${tab}-panel`).hidden = true;
         panel.hidden = false; refreshCaps(); $('#ari-oracle-target').disabled = false;
         $('#ari-oracle-target').focus();
-    });
+    }
+    for (const name of ['random', 'skills']) $(`#ari-generate-${name}`).addEventListener('click', () => open(name, name));
     $('#ari-oracle-back').addEventListener('click', () => close());
     dialog.addEventListener('close', () => { if (!panel.hidden) close(false); });
     dialog.addEventListener('cancel', event => { if (!panel.hidden) { event.preventDefault(); close(); } });
-    $('#ari-oracle-target').addEventListener('change', () => { ticket++; service.cancel(); clearDraft(); status(); refreshCaps(); });
+    $('#ari-oracle-target').addEventListener('change', () => { ticket++; service.cancel(); restore('', true); refreshCaps(); });
     $('#ari-oracle-cancel').addEventListener('click', () => {
-        ticket++; service.cancel(); clearDraft(); status('已取消，现有配置未修改。');
+        ticket++; service.cancel(); showDraft(service.resume($('#ari-oracle-target').value)); status('已取消本次请求。');
         $('#ari-oracle-target').disabled = false; refreshCaps();
     });
     $('#ari-oracle-generate').addEventListener('click', async () => {
         const own = ++ticket;
         try {
-            const request = { ...options, ...fields.read() };
+            const target = $('#ari-oracle-target').value;
+            const request = target === 'arc' ? options : { ...options, ...fields.read() };
             clearDraft(); status('正在读取剧情资料并生成…'); $('#ari-oracle-target').disabled = true;
-            const pending = service.generate($('#ari-oracle-target').value, request, $('#ari-oracle-requirements').value,
+            const pending = service.generate(target, request, $('#ari-oracle-requirements').value,
                 count => status(`神谕正在生成，已接收 ${count} 字符…`));
             refreshCaps();
             const result = await pending;
             if (own !== ticket || panel.hidden) return;
-            value = result.value; $('#ari-oracle-raw').textContent = result.raw;
-            $('#ari-oracle-request').textContent = result.messages.map(m => `${m.role}\n${m.content}`).join('\n\n');
-            $('#ari-oracle-notes').textContent = result.notes.join('\n'); renderPreview();
-            status(result.error || '生成完成。可修改预览，再保存并应用；本次固定参数仍参与校验。', !!result.error);
-        } catch (error) { if (own === ticket && !panel.hidden) status(error.message, true); }
+            showDraft(result);
+            status(result.error ? '已收到回复，请修正预览或编辑草稿 JSON。' : '生成完成，可编辑草稿后保存。');
+        } catch (error) { if (own === ticket && !panel.hidden) { showDraft(service.resume($('#ari-oracle-target').value)); status(error.message, true); } }
         finally { if (own === ticket) { $('#ari-oracle-target').disabled = false; refreshCaps(); } }
     });
     for (const [id, saveOnly] of [['ari-oracle-apply', false], ['ari-oracle-save-only', true]]) $('#' + id).addEventListener('click', () => {
         try {
-            const result = service.apply(value, { saveOnly, enableRandom: $('#ari-oracle-enable-random').checked, enableSkills: $('#ari-oracle-enable-skills').checked });
-            onApply(); status(`已${saveOnly ? '保存到组库' : '保存并应用'}：${[...result.randomGroups, ...result.skillGroups].map(g => g.name).join('、')}。`); validate();
+            const arc = $('#ari-oracle-target').value === 'arc';
+            const result = service.apply(value, arc ? { enableArc: $('#ari-oracle-enable-arc').checked }
+                : { saveOnly, applyRandom: $('#ari-oracle-select-random').checked, loadSkills: $('#ari-oracle-load-skills').checked,
+                    enableRandom: $('#ari-oracle-enable-random').checked, enableSkills: $('#ari-oracle-enable-skills').checked });
+            onApply();
+            if (arc) status(`已应用到当前聊天：${result.arc.name}。`);
+            else {
+                const names = [...result.randomGroups, ...result.skillGroups].map(g => g.name).join('、');
+                const actions = [];
+                if (!saveOnly && result.randomGroups.length && $('#ari-oracle-select-random').checked) actions.push('已选用随机组');
+                if (!saveOnly && result.skillGroups.length && $('#ari-oracle-load-skills').checked) actions.push('已载入技能表');
+                status(`已保存到组库：${names}。${actions.length ? actions.join('，') + '。' : ''}`);
+            }
+            validate();
         } catch (error) { status(error.message, true); validate(); }
     });
     const ctx = getContext();
-    for (const event of ['CHAT_CHANGED', 'MESSAGE_SWIPED', 'MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED']) {
-        if (ctx.eventTypes[event]) ctx.eventSource.on(ctx.eventTypes[event], () => {
-            if (panel.hidden) return;
-            ticket++; service.cancel(); clearDraft(); status('聊天或来源消息已变化，请重新生成。', true);
-            $('#ari-oracle-target').disabled = false; refreshCaps();
-        });
-    }
+    if (ctx.eventTypes.CHAT_CHANGED) ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
+        if (panel.hidden || owner === service.currentOwner()) return;
+        ticket++; service.cancel(); restore('已切换聊天。切回原聊天并选择原生成类型，可取回草稿。');
+        $('#ari-oracle-target').disabled = false; refreshCaps();
+    });
+    service.subscribe(refreshCaps);
     document.addEventListener('story-oracle-ready', refreshCaps);
-    return { refreshCaps };
+    return { refreshCaps, openArc: () => open('arc', 'narrative') };
 }

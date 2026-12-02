@@ -359,3 +359,12 @@ body:has(#ari-workbench[open]) { overflow: hidden; }
 
 #ari-workbench .ari-story-card progress { display: block; width: 100%; margin-top: .5rem; accent-color: var(--ari-accent); }
 #ari-workbench .ari-chronicle-preview { width: 100%; box-sizing: border-box; resize: vertical; }
+#ari-workbench .ari-arc-steps { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .45rem; }
+#ari-workbench .ari-arc-steps li { padding: .25rem .55rem; border: 1px solid var(--ari-border); border-radius: .4rem; color: var(--ari-muted); }
+#ari-workbench .ari-arc-steps [aria-current="step"] { color: var(--ari-text); border-color: var(--ari-accent); font-weight: 700; }
+#ari-workbench .ari-arc-beat { min-width: 0; margin: 1rem 0; border: 1px solid var(--ari-border); }
+#ari-workbench .ari-arc-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 .75rem; }
+#ari-workbench .ari-arc-beat input, #ari-workbench .ari-arc-beat select, #ari-workbench .ari-arc-beat textarea { min-width: 0; max-width: 100%; }
+@media (max-width: 600px) {
+    #ari-workbench .ari-arc-grid { grid-template-columns: minmax(0,1fr); }
+}

@@ -4,7 +4,7 @@ import { SETTINGS_KEY } from '../core.js';
 import { parseConfigFile, serializeConfigFile } from '../config-transfer.js';
 import {
     NARRATIVE_KEY, checkConditions, foldNarrative, normalizeNarrativeConfig, prepareNarrativeTurn,
-    validateNarrativeReport,
+    summarizeThreads, validateNarrativeReport,
 } from '../narrative.js';
 
 const rule = (id, commands, metadata, diceSides = 1) => ({
@@ -18,6 +18,21 @@ const cfg = (extra = {}) => normalizeNarrativeConfig({
     sceneRevision: 'market', sceneGroupRevision: 'market', ...extra,
 });
 const chosen = result => result.rolls.filter(roll => result.narrative.candidates.includes(roll.candidateId));
+
+test('skill conditions match local outcomes, optional exact names and explicitly included passive checks', () => {
+    const context = { ready: false, skills: { results: [
+        { name: ' 交涉 ', passed: true, critical: 'success' }, { name: '侦查', passed: false, critical: null },
+    ] }, passiveSkill: { name: '洞悉', passed: false, critical: 'failure', injected: false } };
+    const match = (outcome, name, extra) => checkConditions([{ type: 'skill', outcome, skillName: name, ...extra }], context);
+    assert.equal(match('critical_success', ''), true);
+    assert.equal(match('pass', ' 交涉'), true);
+    assert.equal(match('failure', '侦查'), true);
+    assert.equal(match('critical_failure', ''), false);
+    assert.equal(match('critical_failure', '洞悉', { includePassive: true }), true);
+    assert.equal(match('failure', '洞悉', { includePassive: true }), true);
+    assert.equal(match('pass', '涉'), false);
+    assert.equal(checkConditions([{ type: 'skill', outcome: 'failure', includePassive: true }], {}), false);
+});
 
 test('long and scene groups share one event and detail slot, with only explicitly marked d1 persistent', () => {
     const lists = settings(
@@ -115,6 +130,82 @@ test('three active threads is a cap, and stale later turns cannot recreate a rem
     assert.deepEqual(foldNarrative(chat).threads.map(thread => thread.title), ['a', 'b', 'c']);
     chat[1].swipe_id = 1;
     assert.deepEqual(foldNarrative(chat).threads, []);
+});
+
+test('turn snapshots admit extra storylines and preserve them when the current cap is lowered', () => {
+    const chat = [];
+    for (const [i, cap] of [3, 3, 3, 4, null, 0].entries()) {
+        const turn = {...turnAt(chat, String(i)), snapshot:cfg({activeThreadLimit:cap})};
+        chat.push(user(turn), reply(String(i), {0:{report:report(turn,{newThread:newThread('线索' + i)})}}));
+    }
+    const s = {...state(), ...foldNarrative(chat, chat.length, {arcConfig:cfg({activeThreadLimit:1})})};
+    assert.equal(s.threads.length, 5);
+    const {narrative} = prepareNarrativeTurn(settings(),cfg({activeThreadLimit:1}),s);
+    for (const thread of s.threads) assert.ok(narrative.prompt.includes(thread.id + '：' + thread.title));
+    assert.deepEqual(foldNarrative(JSON.parse(JSON.stringify(chat))).threads,s.threads);
+});
+
+test('event and detail budgets allow unlimited and custom values, with independent topic and thread deduplication', () => {
+    const rules = Array.from({length:14}, (_, i) => rule(String(i), ['行动'], {effect:i < 7 ? 'event' : 'detail', topic:'clue', threadId:'t'}));
+    const s = {...state(), threads:[{id:'t',title:'旧线',status:'active',facts:[]}]};
+    const select = config => prepareNarrativeTurn(settings(group('long',rules)), cfg(config), s, () => 0);
+    const options = {eventBudget:null, detailBudget:5, dedupeTopics:false, dedupeThreads:false};
+    assert.equal(chosen(select(options)).length,12);
+    assert.equal(chosen(select({...options, detailBudget:null})).length,14);
+    assert.equal(chosen(select({...options, quietNext:true})).length,5);
+    for (const [key, reason] of [['dedupeTopics','duplicate_topic'],['dedupeThreads','duplicate_thread']]) {
+        const result = select({...options,[key]:true});
+        assert.equal(chosen(result).length,1);
+        assert.ok(result.rolls.some(roll => roll.reason === reason));
+    }
+});
+
+test('a long title cannot consume the entire thread summary or hide a later active line', () => {
+    const threads = Array.from({length:3}, (_, i) => ({
+        id:'thread-' + i, status:'active', title:i ? '调查' + i : '长'.repeat(4000),
+        cause:'原因', question:'问题', facts:[],
+    }));
+    const summary = summarizeThreads(threads);
+    assert.ok(summary.length <= 1500);
+    assert.match(summary,/thread-2：调查2/);
+    assert.match(summary,/thread-0：长/);
+});
+
+test('topic cooldown follows player-selected user turns and can be disabled during an existing cooldown', () => {
+    const lists = settings(group('long',[rule('first', ['脚印'], {topic:'clue'})]));
+    const config = cfg({topicCooldownTurns:4});
+    const result = prepareNarrativeTurn(lists,config,state(),() => 0);
+    const chat = [{is_user:true,extra:{[SETTINGS_KEY]:result}},{is_user:true}];
+    const s = foldNarrative(chat);
+    assert.equal(s.cooldowns.clue,3);
+    assert.equal(prepareNarrativeTurn(lists,cfg({topicCooldownTurns:0}),s,() => 0).rolls[0].reason,'selected');
+    assert.equal(foldNarrative(chat,chat.length,{arcConfig:cfg({topicCooldownTurns:1})}).cooldowns.clue,0);
+});
+
+test('currently effective scene, long-term and private auto groups are drawn once, gated by the master switch', () => {
+    const lists = settings(...['long','scene','beat','auto'].map(id => group(id,[rule(id,[id],{})])));
+    const config = cfg({arcEnabled:true});
+    const s = {...state(), arcState:{beat:{sceneGroupId:'beat',preferTopics:[],reduceTopics:[]}}};
+    const ids = (store, conf = config) => prepareNarrativeTurn(store,conf,s,() => 0).rolls.map(r => r.groupId);
+    assert.deepEqual(ids({...lists,autoNarrativeGroupId:'auto'}),['long','beat','auto']);
+    assert.deepEqual(ids({...lists,autoNarrativeGroupId:'beat'}),['long','beat']);
+    assert.deepEqual(ids({...lists,autoNarrativeGroupId:'auto',enabled:false}),[]);
+    assert.deepEqual(ids(lists,{...config,longGroupId:null,sceneGroupId:null}),['beat']);
+    s.arcState.beat.sceneGroupId = 'long';
+    assert.deepEqual(ids(lists),['long'], 'an explicit beat binding overrides the ordinary scene even when it reuses the long group');
+    assert.deepEqual(ids(lists,{...config,arcEnabled:false,sceneGroupId:'long'}),['long']);
+    s.arcState.beat.sceneGroupId = 'removed';
+    assert.deepEqual(ids(lists),['long','scene']);
+});
+
+test('showing game mechanics removes backstage-only wording and supplies the requested beat title', () => {
+    const s = {...state(),arcState:{beat:{id:'b',title:'第四幕',tone:'寻找旧证据',preferTopics:[],reduceTopics:[]}}};
+    const prompt = value => prepareNarrativeTurn(settings(),cfg({arcEnabled:true, showMechanics:value}),s).narrative.prompt;
+    assert.match(prompt(false),/正文不要播报骰点/);
+    assert.match(prompt(false),/严禁在正文中提及幕次名称/);
+    assert.doesNotMatch(prompt(true),/不要播报骰点|严禁在正文中提及|仅作幕后叙事参考/);
+    assert.match(prompt(true),/第四幕/);
+    assert.match(prompt(true),/寻找旧证据/);
 });
 
 test('wrong revisions reject reports and evidence must be in narrative text outside the MVU packet', () => {

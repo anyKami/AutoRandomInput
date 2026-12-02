@@ -1,3 +1,5 @@
+import { selectedExtra, SETTINGS_KEY } from './draw-state.js';
+
 // Local statistics are derived from immutable user-message rolls and the selected
 // swipe of each AI reply. Never use inherited MVU reports as new adoptions.
 export const SKILL_REPORTS_KEY = 'auto_random_input_skill_reports';
@@ -11,7 +13,7 @@ export function skillReportsForReply(message, messageId, turn, legacyReport = nu
 }
 
 export function reportsForSkillTurn(chat, userIndex, legacyReport = null, reportFloors = null) {
-    const turn = chat[userIndex]?.extra?.auto_random_input?.skills;
+    const turn = selectedExtra(chat[userIndex])?.[SETTINGS_KEY]?.skills;
     if (!turn?.results?.length) return { reports: [], found: false };
     const checkIds = new Set(turn.results.map(result => result.id));
     const reports = new Map();
@@ -40,7 +42,7 @@ export function collectSkillStatistics(chat, legacyReport = null) {
     for (let i = 0; i < chat.length; i++) {
         const message = chat[i];
         if (!message?.is_user || message.is_system) continue;
-        const turn = message.extra?.auto_random_input?.skills;
+        const turn = selectedExtra(message)?.[SETTINGS_KEY]?.skills;
         if (!Array.isArray(turn?.results) || !turn.results.length) continue;
         const { reports } = reportsForSkillTurn(chat, i, legacyReport);
         const adopted = new Set(reports.filter(report => report.处理 === '采用检定').map(report => report.检定ID));

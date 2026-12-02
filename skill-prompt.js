@@ -1,11 +1,15 @@
 const narration = '正文保持叙事沉浸感：只通过动作、对白、环境和实际后果自然表现行动成败，不复述或播报技能检定结果。正文及角色对白不得出现骰型、骰点、技能加值、技能值、DC、计算公式，或“检定通过/失败”“大成功/大失败”“采用/延后/忽略该检定”等规则性结论；不要让人物知道自己正在投骰或接受技能检定。不要在正文外另加检定摘要、括号注解、系统播报或作者说明来解释结果。世界内本来存在的技艺名称仍可自然使用。';
 export const SKILL_NARRATION_RULES = narration + '需要回报的检定处理、下一轮选择和数值仅写入角色卡原有的 MVU 更新块，照常更新变量；不要把 MVU 数据转述到正文。';
+const openRolls = '采用明骰叙事。可按玩家要求在正文展示本地骰点、DC、成败或检定摘要，保持角色卡格式。';
 
 export function passiveSkillPrompt(check) {
     const insight = check.critical === 'success'
         ? '写出一次极度敏锐的顿悟：让一个细节揭示极有价值的隐秘线索，或让一句内心独白恰好点破玄机。'
         : '让主角下意识察觉环境、神态或话语中的一处微妙违和，或让一句贴合这项技能气质的内心独白或吐槽闪过脑海。';
-    return `结合眼前情境，让主角凭借【${check.name}】产生直觉。${insight}尊重人物视角和已经发生的事实。\n${narration}不要写“被动检定通过”。这条直觉无需写入 MVU 或回报处理结果。`;
+    const style = check.showMechanics
+        ? `${openRolls}本次被动检定：d${check.sides} 骰点 ${check.result}，加值 ${check.modifier}，总数 ${check.total}，DC ${check.dc}。`
+        : narration + '不要写“被动检定通过”。';
+    return `结合眼前情境，让主角凭借【${check.name}】产生直觉。${insight}尊重人物视角和已经发生的事实。\n${style}这条直觉无需写入 MVU 或回报处理结果。`;
 }
 
 export function dcSkillPrompt(turn) {
@@ -28,10 +32,10 @@ DC 难度参考：${guide}。请始终按普通难度选择下一轮的原始 DC
 
 这是为对话添加意外性的自由辅助工具，以用户最新要求为准。
 默认结合用户实际行动，把本地检定结果融入剧情；用户可以沿用、重复、修改或忽略检定，不因回复编辑、骰型变化、条件变化或请求ID不同就宣布检定无效。
-不要强迫用户执行预定行动。用户另有要求时按用户要求处理；需要说明本轮怎样使用检定时，仅写入 MVU 的“本轮处理”。
+不要强迫用户执行预定行动。用户另有要求时按用户要求处理；${request.showMechanics ? '采用情况照常回报到 MVU 的“本轮处理”。' : '需要说明本轮怎样使用检定时，仅写入 MVU 的“本轮处理”。'}
 本轮没有候选检定时正常回应。需要掷骰时由插件在下一次发送时本地完成，不要编造插件骰点。
 继续遵守角色卡原有的正文格式、篇幅和人物设定；若要求 content 标签包裹正文，保留完整的成对标签，插件说明不计入正文篇幅。
-${SKILL_NARRATION_RULES}
+${request.showMechanics ? openRolls : SKILL_NARRATION_RULES}
 
 为下一轮准备待判定：
 ${request.mode === 'every' ? '每轮模式：尽量结合剧情提供至少一项。' : '挑战模式：按需要提供检定，没有需要时可留空。'}

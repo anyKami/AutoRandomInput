@@ -127,6 +127,7 @@
       </div>
       <p id="ari-skills-difficulty-note" class="ari-skill-note"></p>
       <label class="ari-toggle"><input id="ari-skills-criticals" type="checkbox" checked><span class="ari-switch"></span><span>自然极值强制成败（默认开启）</span></label>
+      <label class="ari-toggle"><input id="ari-skills-show-mechanics" type="checkbox"><span class="ari-switch"></span><span>允许在正文展示骰点、DC 和幕次（当前聊天）</span></label>
       <p class="ari-skill-note">自然1强制大失败、自然最大点强制大成功。AI 按普通标准提供原始 DC；插件本地换算难度。实际行动是否采用仍由 AI 回报，不强迫玩家执行预定行动。</p>
       <details class="ari-group-section">
         <summary>被动暗骰（内心小剧场）</summary>
@@ -180,26 +181,28 @@
       <h3 id="ari-auto-oracle-title">自动生成随机指令</h3>
       <label class="ari-toggle"><input id="ari-auto-oracle-enabled" type="checkbox"><span class="ari-switch"></span><span id="ari-auto-oracle-label">当前聊天：自动生成已关闭</span></label>
       <p id="ari-auto-oracle-hint" class="ari-skill-note"></p>
-      <dialog id="ari-auto-oracle-confirm" class="ari-transfer-card" aria-labelledby="ari-auto-oracle-confirm-title" aria-describedby="ari-auto-oracle-confirm-notice">
-        <h4 id="ari-auto-oracle-confirm-title">开启自动生成？</h4>
-        <p id="ari-auto-oracle-confirm-notice">此功能会增加 API 调用次数。完成设置后会立即调用故事神谕一次，之后每累计设定数量的 AI 回复再调用一次。</p>
-        <p>默认更新并选用本聊天的专用自动配置组；也可勾选追加模式，直接附在现有指令后，不新建配置组。</p>
-        <div class="ari-transfer-actions"><button id="ari-auto-oracle-confirm-cancel" type="button" autofocus>取消</button><button id="ari-auto-oracle-confirm-ok" class="ari-primary" type="button">继续设置</button></div>
-      </dialog>
       <form id="ari-auto-oracle-form" hidden>
-        <label class="ari-oracle-field"><span>每新增多少层 AI 回复生成一次</span><input id="ari-auto-oracle-interval" type="number" min="1" step="1" required value="1"></label>
+        <label class="ari-oracle-field"><span>开启自动生成时</span><select id="ari-auto-oracle-start-mode"><option value="immediate">立即生成一次</option><option value="wait">等触发条件</option></select></label>
+        <label class="ari-oracle-field"><span>触发策略</span><select id="ari-auto-oracle-trigger-mode"><option value="floor">按 AI 楼层间隔</option><option value="deck">按自动牌库余量补货</option><option value="both">楼层间隔或牌库余量（先到先触发）</option></select></label>
+        <label id="ari-auto-oracle-floor-options" class="ari-oracle-field"><span>每新增多少层 AI 回复生成一次</span><input id="ari-auto-oracle-interval" type="number" min="1" step="1" required value="1"></label>
+        <label class="ari-oracle-field"><span>自动生成规则抽取方式</span><select id="ari-auto-oracle-draw-mode"><option value="dice">普通骰子（放回）</option><option value="deck">牌库模式（不放回）</option></select></label>
+        <div id="ari-auto-oracle-deck-options" hidden>
+          <label class="ari-oracle-field"><span>当剩余 ≤ N 张时自动补货</span><input id="ari-auto-oracle-deck-threshold" type="number" min="0" max="99" step="1" required value="0"></label>
+          <p class="ari-skill-note">余量补货使用牌库模式。任一启用的自动牌库达到阈值时更新整批自动骰子。填 0 表示抽空后补货。</p>
+        </div>
         <label class="ari-oracle-field"><span>每骰指令条数</span><input id="ari-auto-oracle-command-count" type="number" min="1" max="100" step="1" required value="10"></label>
         <label class="ari-oracle-field"><span>骰子数量</span><input id="ari-auto-oracle-rule-count" type="number" min="1" max="10" step="1" required value="3"></label>
         <label class="ari-oracle-field"><span>骰子面数</span><select id="ari-auto-oracle-dice-sides"><option value="1">d1</option><option value="2">d2</option><option value="3">d3</option><option value="4">d4</option><option value="5">d5</option><option value="6">d6</option><option value="7">d7</option><option value="8">d8</option><option value="9">d9</option><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
         <label class="ari-oracle-field"><span>指令映射</span><select id="ari-auto-oracle-mapping"><option value="first">前 N 点有指令，后续留空</option><option value="even">均匀覆盖所有点数</option></select></label>
         <label class="ari-toggle"><input id="ari-auto-oracle-scene" type="checkbox" aria-describedby="ari-auto-scene-help"><span class="ari-switch"></span><span>场景变量变化时立即自动生成新场景指令</span></label>
-        <p id="ari-auto-scene-help" class="ari-skill-note">需开启剧情增强并填写场景变量路径，从下次换场生效。追加模式下，旧场景组过期后会追加到平时使用的组。</p>
+        <p id="ari-auto-scene-help" class="ari-skill-note">需开启剧情增强并填写场景变量路径，从下次换场生效。跟随场景追加时，依次使用当前幕绑定组、有效场景组、平时组。</p>
         <label class="ari-toggle"><input id="ari-auto-oracle-append" type="checkbox"><span class="ari-switch"></span><span>在现有指令后追加（不新建配置组）</span></label>
-        <p id="ari-auto-oracle-append-note" class="ari-skill-note">勾选后在当前选中配置组末尾附加自动骰子；每次更新只替换自动部分，不累积、不覆盖原有手写指令。仅当前聊天生效。</p>
+        <label id="ari-auto-oracle-replace-choice" class="ari-oracle-field"><span>每次替换的目标</span><select id="ari-auto-oracle-replace-target"></select></label>
+        <label id="ari-auto-oracle-append-choice" class="ari-oracle-field" hidden><span>追加到哪个组</span><select id="ari-auto-oracle-append-target"></select></label>
+        <p id="ari-auto-oracle-append-note" class="ari-skill-note"></p>
         <label class="ari-oracle-field"><span>自定义提示词（可留空）</span><textarea id="ari-auto-oracle-prompt" rows="4" maxlength="6000" placeholder="留空时根据近期剧情和世界书设定，为接下来几轮生成随机指令。"></textarea></label>
-        <p class="ari-skill-note">沿用神谕的资料来源和超时设置。未勾选时使用原有专用自动组；勾选后仅更新当前聊天附加的骰子，不修改共享组库。关闭自动生成后已附加内容仍可使用。</p>
-        <button id="ari-auto-oracle-regenerate" type="button">立即重新生成</button>
-        <div id="ari-auto-oracle-start-actions" class="ari-transfer-actions" hidden><button class="ari-primary" type="submit">开始自动生成</button><button id="ari-auto-oracle-setup-cancel" type="button">取消设置</button></div>
+        <p class="ari-skill-note">生成会调用一次故事神谕，沿用神谕的资料来源和超时设置。已生成的内容在关闭后仍可使用。</p>
+        <button id="ari-auto-oracle-regenerate" type="button">手动生成一次</button>
       </form>
       <p id="ari-auto-oracle-master-note" class="ari-skill-note">随机指令总开关关闭：仍会生成配置，发送时不会追加指令。如需使用，请在随机指令页开启总开关。</p>
       <p id="ari-auto-oracle-progress" class="ari-skill-note" role="status" aria-live="polite"></p>
@@ -217,19 +220,24 @@
   <section id="ari-oracle-panel" class="ari-page" aria-labelledby="ari-oracle-title" hidden>
     <div class="ari-transfer-heading"><h3 id="ari-oracle-title">神谕生成配置</h3><button id="ari-oracle-back" type="button">返回编辑</button></div>
     <p id="ari-oracle-capability"></p>
-    <label class="ari-oracle-field"><span>生成类型</span><select id="ari-oracle-target"><option value="random">随机指令</option><option value="skills">技能配置</option><option value="both">两者一起生成</option></select></label>
+    <label class="ari-oracle-field"><span>生成类型</span><select id="ari-oracle-target"><option value="random">随机指令</option><option value="skills">技能配置</option><option value="both">随机指令与技能一起生成</option><option value="arc">剧作弧线</option></select></label>
     <label class="ari-oracle-field"><span>本次额外要求（可留空）</span><textarea id="ari-oracle-requirements" rows="3" maxlength="6000" placeholder="留空时优先生成适合角色卡长期使用的配置。例如：偏重调查和人际互动，保留平静日常的可能性。"></textarea></label>
-    <details><summary>本次参数限制</summary><p class="ari-skill-note">临时调整只影响本次生成，不改变全局默认值。修改后点击重新生成；预览仍按发起时的限制校验。</p><div id="ari-oracle-constraints" class="ari-oracle-fields"></div></details>
+    <p class="ari-skill-note">在设置中关闭全部资料来源后，神谕仅按本次要求生成。</p>
+    <details id="ari-oracle-constraint-section"><summary>本次生成建议</summary><p class="ari-skill-note">这些参数用于请求神谕，保存时以你编辑后的草稿为准。</p><div id="ari-oracle-constraints" class="ari-oracle-fields"></div></details>
     <div class="ari-transfer-actions"><button id="ari-oracle-generate" class="ari-primary" type="button">生成 / 重新生成</button><button id="ari-oracle-cancel" type="button">取消本次生成</button></div>
     <p id="ari-oracle-status" role="status" aria-live="polite"></p>
     <p id="ari-oracle-notes" class="ari-skill-note"></p>
     <div id="ari-oracle-preview"></div>
+    <details id="ari-oracle-json-section" hidden><summary>编辑草稿 JSON</summary><label class="ari-oracle-field"><span>完整配置（可直接修正或复制）</span><textarea id="ari-oracle-json" rows="12" spellcheck="false"></textarea></label></details>
     <p id="ari-oracle-validation" role="status" aria-live="polite"></p>
     <details><summary>原始回复</summary><pre id="ari-oracle-raw"></pre></details>
     <details><summary>本次发出的请求（仅本次窗口保留）</summary><pre id="ari-oracle-request"></pre></details>
     <section class="ari-transfer-card">
+      <label id="ari-oracle-select-random-label" class="ari-transfer-choice" hidden><input id="ari-oracle-select-random" type="checkbox" checked><span>选用生成的随机指令组</span></label>
       <label id="ari-oracle-enable-random-label" class="ari-transfer-choice"><input id="ari-oracle-enable-random" type="checkbox"><span>应用后开启随机指令</span></label>
+      <label id="ari-oracle-load-skills-label" class="ari-transfer-choice" hidden><input id="ari-oracle-load-skills" type="checkbox" checked><span>载入生成的技能表</span></label>
       <label id="ari-oracle-enable-skills-label" class="ari-transfer-choice"><input id="ari-oracle-enable-skills" type="checkbox"><span>应用后开启技能检定</span></label>
+      <label id="ari-oracle-enable-arc-label" class="ari-transfer-choice" hidden><input id="ari-oracle-enable-arc" type="checkbox"><span>同时启用剧情增强与剧作弧线</span></label>
       <p id="ari-oracle-apply-note" class="ari-skill-note"></p>
       <div class="ari-transfer-actions"><button id="ari-oracle-save-only" type="button" disabled>仅保存到组库</button><button id="ari-oracle-apply" class="ari-primary" type="button" disabled>保存并应用</button></div>
     </section>

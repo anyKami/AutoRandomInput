@@ -5,6 +5,20 @@ import { installSendHooks } from '../send.js';
 import { AUTO_ORACLE_KEY, autoOracleOwner } from '../oracle-auto-state.js';
 
 const user = mes => ({ is_user: true, is_system: false, mes, extra: {} });
+
+test('a sent user swipe owns its snapshot and a repeated send reuses it', () => {
+    const prior = { [SETTINGS_KEY]: { block:'old' } }, current = {};
+    const message = { ...user('选择'), swipe_id:1, extra:prior, swipe_info:[{extra:prior},{extra:current}] };
+    const settings = normalizeSettings(); settings.enabled = true;
+    const record = {rolls:[],block:'',display:'',skills:{results:[{id:'new'}]}};
+    const sent = processMessage([message], 0, settings, Math.random, record);
+    assert.equal(current[SETTINGS_KEY]?.skills.results[0].id, 'new');
+    assert.equal(sent.record, current[SETTINGS_KEY]);
+    assert.equal(prior[SETTINGS_KEY].block, 'old');
+    message.extra = {};
+    assert.equal(processMessage([message], 0, settings), null);
+});
+
 function host() {
     const settings = normalizeSettings();
     settings.enabled = true;
@@ -198,6 +212,23 @@ test('legacy saved narrative blocks are restored for a swipe without also regist
     await h.before('swipe');
     assert.equal(message.mes, '用户输入' + text);
     assert.equal(h.prompts.get('auto_random_input_narrative').value, '');
+});
+
+test('director tone survives discarded candidates and replays the original beat on the same user turn without MVU', async () => {
+    const {createArcFromTemplate,setArcBeat} = await import('../story-arc.js');
+    const {NARRATIVE_KEY} = await import('../narrative.js');
+    const h = host(), arc = createArcFromTemplate('slow_romance'), group = activeGroup(h.settings);
+    group.rules = [createRule('日常',{diceSides:1,commands:['留意熟悉的书签']})];
+    h.ctx.chatMetadata = {[NARRATIVE_KEY]:{enabled:true,arcEnabled:true,arc,longGroupId:group.id}};
+    await h.install(); await h.before();
+    assert.match(h.input.value,/书签/);
+    const sent = await h.commit('用户输入');
+    assert.equal(sent.extra[SETTINGS_KEY].narrative.injected,false);
+    const prompt = () => h.prompts.get('auto_random_input_narrative').value;
+    assert.ok(prompt().includes(arc.beats[0].tone)); assert.doesNotMatch(prompt(),/书签/);
+    setArcBeat(h.ctx.chat,1,arc.beats[1].title,arc);
+    await h.before('regenerate'); assert.ok(prompt().includes(arc.beats[0].tone));
+    h.input.value = '继续'; await h.before(); assert.ok(prompt().includes(arc.beats[1].tone));
 });
 
 test('d100 reaches recall once, reuses its range snapshot on retries, and saves the same result', async t => {

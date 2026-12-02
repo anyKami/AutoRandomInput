@@ -1,4 +1,4 @@
-import { NARRATIVE_TOPICS, normalizeCommandMetadata } from './core.js';
+import { NARRATIVE_TOPICS, SKILL_CONDITION_OUTCOMES, normalizeCommandMetadata } from './core.js';
 import { mountNarrativePanel } from './narrative-panel.js';
 
 const TOPIC_LABELS = { daily: '日常', relationship: '关系', clue: '线索', opportunity: '机会', obstacle: '阻碍', conflict: '冲突', callback: '旧事回访', atmosphere: '氛围', general: '未分类' };
@@ -56,14 +56,33 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
         conditions.replaceChildren();
         meta.conditions.forEach((condition, index) => {
             const item = document.createElement('div'), kind = document.createElement('select'); kind.setAttribute('aria-label', `条件 ${index + 1} 类型`);
-            [['stat','MVU 变量'],['label','场景标签'],['thread','剧情线状态']].forEach(([value,text]) => kind.append(new Option(text,value))); kind.value = condition.type;
-            kind.addEventListener('change', () => { meta.conditions[index] = kind.value === 'stat' ? { type:'stat', path:'stat_data.', op:'eq', value:'' } : kind.value === 'thread' ? { type:'thread', threadId:'', status:'active' } : { type:'label', value:'' }; save(); draw(); }); item.append(kind);
+            [['stat','MVU 变量'],['label','场景标签'],['thread','剧情线状态'],['skill','本轮技能检定']].forEach(([value,text]) => kind.append(new Option(text,value))); kind.value = condition.type;
+            kind.addEventListener('change', () => {
+                const defaults = { stat: { path: 'stat_data.', op: 'eq', value: '' }, label: { value: '' },
+                    thread: { threadId: '', status: 'active' }, skill: { outcome: 'critical_failure', skillName: '', includePassive: false } };
+                meta.conditions[index] = { type: kind.value, ...defaults[kind.value] };
+                save(); draw();
+            }); item.append(kind);
             const field = (placeholder, value, change) => { const input = document.createElement('input'); input.placeholder = placeholder; input.setAttribute('aria-label', `条件 ${index + 1} ${placeholder}`); input.value = value ?? ''; input.addEventListener('input', () => { change(input.value); save(); }); item.append(input); };
             if (condition.type === 'stat') {
                 field('stat_data.路径', condition.path, value => { condition.path = value; });
                 const op = document.createElement('select'); op.setAttribute('aria-label', `条件 ${index + 1} 运算符`); ['eq','ne','gt','gte','lt','lte','contains'].forEach(value => op.append(new Option(value,value))); op.value = condition.op; op.addEventListener('change', () => { condition.op = op.value; save(); }); item.append(op);
                 const type = document.createElement('select'); type.setAttribute('aria-label', `条件 ${index + 1} 值类型`); [['string','文字'],['number','数字'],['boolean','布尔']].forEach(([value,text]) => type.append(new Option(text,value))); type.value = typeof condition.value; item.append(type);
                 const value = document.createElement('input'); value.placeholder = '比较值'; value.setAttribute('aria-label', `条件 ${index + 1} 比较值`); value.value = String(condition.value ?? ''); const update = () => { const raw = value.value; const valid = type.value === 'number' ? raw.trim() !== '' && Number.isFinite(Number(raw)) : type.value === 'boolean' ? ['true','false'].includes(raw) : true; condition.value = !valid ? '' : type.value === 'number' ? Number(raw) : type.value === 'boolean' ? raw === 'true' : raw; value.setCustomValidity(valid ? '' : '请输入有效的比较值'); save(); }; type.addEventListener('change', update); value.addEventListener('input', update); item.append(value);
+            } else if (condition.type === 'skill') {
+                const outcome = document.createElement('select');
+                outcome.setAttribute('aria-label', `条件 ${index + 1} 检定结果`);
+                for (const [value, text] of Object.entries(SKILL_CONDITION_OUTCOMES)) outcome.append(new Option(text, value));
+                outcome.value = condition.outcome;
+                outcome.addEventListener('change', () => { condition.outcome = outcome.value; save(); });
+                item.append(outcome);
+                field('留空匹配任意技能', condition.skillName, value => { condition.skillName = value; });
+                const label = document.createElement('label'), passive = document.createElement('input');
+                label.className = 'ari-once-choice';
+                passive.type = 'checkbox'; passive.checked = condition.includePassive === true;
+                passive.setAttribute('aria-label', `条件 ${index + 1} 包含被动暗骰`);
+                passive.addEventListener('change', () => { condition.includePassive = passive.checked; save(); });
+                label.append(passive, ' 包含被动暗骰'); item.append(label);
             } else if (condition.type === 'label') field('场景标签', condition.value, value => { condition.value = value; });
             else if (condition.type === 'thread') {
                 const thread = document.createElement('select'); thread.setAttribute('aria-label', `条件 ${index + 1} 剧情线`); thread.append(new Option('选择剧情线','')); getThreads().forEach(t => thread.append(new Option(t.title,t.id))); thread.value = condition.threadId ?? ''; thread.addEventListener('change', () => { condition.threadId = thread.value; save(); }); item.append(thread);

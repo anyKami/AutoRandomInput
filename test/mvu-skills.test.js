@@ -6,6 +6,7 @@ import { SETTINGS_KEY, normalizeSettings } from '../core.js';
 import { installSendHooks } from '../send.js';
 import { createSkillGroup, loadSkillGroup } from '../skill-groups.js';
 import { NARRATIVE_KEY } from '../narrative.js';
+import { collectDrawState } from '../draw-state.js';
 
 function fixture(host) {
     const listeners = new Map();
@@ -31,6 +32,115 @@ function fixture(host) {
     };
     return { ctx, data, service, input, commit, reply, parse, install: () => installSendHooks(() => ctx, () => {}, () => input, () => false, service) };
 }
+
+for (const narrative of [false, true]) for (const outcome of ['critical failure', 'ordinary pass', 'no check']) {
+    test(`same-turn skill gate in ${narrative ? 'narrative' : 'ordinary'} mode: ${outcome}`, async t => {
+        const h = fixture();
+        const settings = h.ctx.extensionSettings[SETTINGS_KEY], group = settings.groups[0], rule = group.rules[0];
+        settings.enabled = true;
+        Object.assign(rule, { drawMode: 'deck', diceSides: 1, commands: ['断掉的开锁器'],
+            commandMetadata: [{ once: true, topic: 'obstacle', conditions: [{ type: 'skill', outcome: 'critical_failure' }] }] });
+        if (narrative) h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, longGroupId: group.id };
+        Object.assign(h.ctx.chatMetadata[SKILL_SETTINGS_KEY], { passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+        h.ctx.chat.push({ mes: '门锁锈蚀。' });
+        const checks = outcome === 'no check' ? [] : [{ 技能名: '撬锁', DC: 15 }];
+        h.data.set(0, { stat_data: { 随机指令工作台: { 技能判定: { 待判定: checks } } } });
+        const samples = [...(checks.length ? [outcome === 'critical failure' ? 0 : 0.6] : []), 0.1, 0.99, 0.75];
+        const rng = t.mock.method(Math, 'random', () => samples.shift());
+        await h.install();
+        await h.ctx.eventSource.emit('before', 'normal');
+        const prepared = h.input.value;
+        await h.ctx.eventSource.emit('before', 'normal');
+        const message = await h.commit();
+        const record = message.extra[SETTINGS_KEY], roll = record.rolls[0];
+        const matched = outcome === 'critical failure';
+        assert.equal(record.skills.results[0]?.result, matched ? 1 : checks.length ? 13 : undefined);
+        assert.equal(message.mes.includes('断掉的开锁器'), matched);
+        assert.equal(roll.onceTriggered, matched);
+        assert.equal(record.passiveSkill.critical, 'success');
+        assert.equal(collectDrawState(h.ctx.chat).has(rule.id), matched);
+        if (matched) {
+            assert.ok(message.mes.indexOf('断掉的开锁器') < message.mes.indexOf('技能检定协议'));
+            assert.ok(message.mes.indexOf('技能检定协议') < message.mes.indexOf('被动直觉暗骰'));
+        } else {
+            assert.equal(roll.reason, 'conditions');
+            assert.equal(roll.deckReshuffled, false);
+            if (!narrative) assert.equal(roll.skipped, true);
+        }
+        if (narrative) assert.equal(record.narrative.injected, matched);
+        for (const type of ['regenerate', 'swipe', 'continue']) await h.ctx.eventSource.emit('before', type);
+        assert.equal(message.mes, prepared);
+        assert.equal(rng.mock.callCount(), checks.length + 3);
+    });
+}
+
+test('changing the preceding swipe discards an uncommitted conditional draw; retries on its replacement keep one roll', async t => {
+    const h = fixture();
+    const settings = h.ctx.extensionSettings[SETTINGS_KEY], rule = settings.groups[0].rules[0];
+    settings.enabled = true;
+    Object.assign(rule, { diceSides: 1, commands: ['锁芯折断'], commandMetadata: [{ conditions: [{ type: 'skill', outcome: 'critical_failure' }] }] });
+    const reply = { mes: '锁住的门。', swipe_id: 0 };
+    h.ctx.chat.push(reply);
+    h.data.set(0, { stat_data: { 随机指令工作台: { 技能判定: { 待判定: [{ 技能名: '撬锁', DC: 15 }] } } } });
+    const emit = (event, ...args) => h.ctx.eventSource.emit(event, ...args);
+    const rng = t.mock.method(Math, 'random', () => 0);
+    await h.install();
+    await emit('before', 'normal');
+    assert.match(h.input.value, /锁芯折断/);
+    reply.swipe_id = 1;
+    h.data.set(0, { stat_data: {} });
+    await emit('swipe', 0);
+    await emit('before', 'normal');
+    await emit('before', 'normal');
+    const message = await h.commit();
+    assert.doesNotMatch(message.mes, /锁芯折断/);
+    assert.deepEqual(message.extra[SETTINGS_KEY].skills.results, []);
+    assert.equal(message.extra[SETTINGS_KEY].rolls[0].reason, 'conditions');
+    assert.equal(rng.mock.callCount(), 3);
+});
+
+test('ordinary conditional-die restoration uses the selected user swipe and its saved command after truncation', async t => {
+    const h = fixture();
+    const settings = h.ctx.extensionSettings[SETTINGS_KEY], rule = settings.groups[0].rules[0];
+    settings.enabled = true;
+    Object.assign(rule, { diceSides: 1, commands: ['锁芯断裂'], commandMetadata: [{ conditions: [{ type: 'skill', outcome: 'critical_failure' }] }] });
+    h.ctx.chat.push({ mes: '旧门。' });
+    h.data.set(0, { stat_data: { 随机指令工作台: { 技能判定: { 待判定: [{ 技能名: '撬锁', DC: 15 }] } } } });
+    const rng = t.mock.method(Math, 'random', () => 0);
+    await h.install();
+    const first = await h.commit(), delivered = first.mes;
+    h.input.value = '离开';
+    await h.commit();
+    h.ctx.chat.pop();
+    assert.equal(first.mes, '查看门锁');
+    const original = first.extra;
+    first.swipe_info = [{ extra: original }, { extra: {} }];
+    first.swipe_id = 1;
+    await h.ctx.eventSource.emit('before', 'continue');
+    assert.equal(first.mes, '查看门锁');
+    first.swipe_id = 0;
+    await h.ctx.eventSource.emit('before', 'continue');
+    assert.equal(first.mes, delivered);
+    assert.equal(rng.mock.callCount(), 3);
+});
+
+test('a failed hidden passive check can wake a table from a script-created message', async t => {
+    const h = fixture({});
+    Object.assign(h.ctx.chatMetadata[SKILL_SETTINGS_KEY], { enabled: false, passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+    const settings = h.ctx.extensionSettings[SETTINGS_KEY], rule = settings.groups[0].rules[0];
+    settings.enabled = true;
+    Object.assign(rule, { diceSides: 1, commands: ['松脱的铰链'], commandMetadata: [{ conditions: [
+        { type: 'skill', outcome: 'failure', skillName: '撬锁', includePassive: true },
+    ] }] });
+    await h.install();
+    const numbers = [0.2, 0, 0.9];
+    t.mock.method(Math, 'random', () => numbers.shift());
+    const message = await h.commit(), record = message.extra[SETTINGS_KEY];
+    assert.equal(record.passiveSkill.critical, 'failure');
+    assert.equal(record.passiveSkill.injected, false);
+    assert.match(message.mes, /松脱的铰链/);
+    assert.doesNotMatch(message.mes, /被动直觉暗骰/);
+});
 
 // MagVarUpdate's updateVariables emits the schema barrier for every role and direct
 // invocation. handleVariablesInMessage adds BEFORE_MESSAGE_UPDATE only for non-users.
@@ -435,8 +545,24 @@ test('an overspent point budget remains guidance and does not block skill reques
     const message = await h.commit();
     assert.ok(message.mes.includes('技能检定协议'));
     assert.equal(message.extra[SETTINGS_KEY].skills.results.length, 0);
-    assert.match(h.service.view().errors.join(), /超过总加值预算/);
+    assert.deepEqual(h.service.view().errors, []);
     assert.equal(random.mock.callCount(), 0);
+});
+
+test('open rolls use the chat style in active and passive instructions and freeze it for replay', async t => {
+    const h = fixture(); await h.install();
+    h.ctx.chatMetadata[NARRATIVE_KEY] = {showMechanics:true};
+    Object.assign(h.ctx.chatMetadata[SKILL_SETTINGS_KEY], {passiveEnabled:true,passiveChance:100});
+    t.mock.method(Math,'random',()=>0.99);
+    await h.ctx.eventSource.emit('before','normal');
+    const message = await h.commit(), record = message.extra[SETTINGS_KEY];
+    assert.equal(record.skills.request.showMechanics, true);
+    assert.equal(record.passiveSkill.showMechanics, true);
+    assert.match(message.mes,/明骰/);
+    assert.doesNotMatch(message.mes,/正文及角色对白不得出现|不要写“被动检定通过”|仅写入 MVU 的“本轮处理”/);
+    h.ctx.chatMetadata[NARRATIVE_KEY].showMechanics = false;
+    await h.ctx.eventSource.emit('before','regenerate');
+    assert.match(message.mes,/明骰/);
 });
 
 test('JSON Patch is accepted; absent, malicious or partial commands do not produce dice', async () => {

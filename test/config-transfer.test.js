@@ -11,6 +11,36 @@ const example = () => JSON.parse(exampleText);
 const stores = () => ({ random: normalizeSettings(), skills: normalizeSkillGroups() });
 const ids = groups => groups.flatMap(group => [group.id, ...(group.rules ?? group.skills).map(item => item.id)]);
 
+test('shareable configurations preserve playable over-budget skills and every condition', () => {
+    const skills = [{name:'观察',modifier:2}];
+    const conditions = Array.from({length:21}, (_, i) => ({type:'label',value:'地点' + i}));
+    const random = createGroup('城镇', {rules:[{name:'市集',diceSides:1,commands:['集市开张'],commandMetadata:[{conditions}]}]});
+    const skill = { name:'调查',diceSides:20,pointLimitMode:'custom',pointLimit:0,skills };
+    const parsed = parseConfigFile(serializeConfigFile([random],[skill]));
+    assert.deepEqual(parsed.randomGroups[0].rules[0].commandMetadata[0].conditions,conditions);
+    assert.deepEqual(parsed.skillGroups[0].skills,skills);
+    assert.equal(parsed.skillGroups[0].pointLimit,0);
+});
+
+test('skill conditions round-trip in slots and d100 ranges and reject malformed inputs', () => {
+    const conditions = [{ type: 'skill', outcome: 'critical_failure', skillName: '观察', includePassive: true },
+        { type: 'skill', outcome: 'pass' }];
+    const group = createGroup('技能联动', { rules: [
+        { name: '意外', diceSides: 1, commands: ['信号中断'], commandMetadata: [{ conditions }] },
+        { name: '巧合', diceSides: 100, ranges: [{ range: '1-100', command: '发现机会', metadata: { conditions } }] },
+    ] });
+    const file = parseConfigFile(serializeConfigFile([group]));
+    const { random, skills } = stores();
+    const rules = importConfigBundle(file, random, skills).randomGroups[0].rules;
+    assert.deepEqual(rules[0].commandMetadata[0].conditions, conditions);
+    assert.deepEqual(rules[1].ranges[0].metadata.conditions, conditions);
+    for (const [field, value] of [['outcome', undefined], ['outcome', 'success'], ['skillName', null], ['includePassive', 'true']]) {
+        const copy = structuredClone(file);
+        copy.randomGroups[0].rules[0].commandMetadata[0].conditions[0][field] = value;
+        assert.throws(() => validateConfigBundle(copy), new RegExp(field));
+    }
+});
+
 test('downloadable mixed example validates and expands commands without losing range gaps or blanks', () => {
     const config = parseConfigFile('\uFEFF' + exampleText);
     assert.equal(config.randomGroups[0].rules[0].commands.length, 20);
@@ -128,7 +158,6 @@ const invalidCases = [
     ['string modifier', b => { b.skillGroups[0].skills[0].modifier = '4'; }, /modifier/],
     ['fractional modifier', b => { b.skillGroups[0].skills[0].modifier = 1.5; }, /modifier/],
     ['modifier below range', b => { b.skillGroups[0].skills[0].modifier = -5; }, /加值/],
-    ['overspent budget', b => { b.skillGroups[0].skills[0].modifier = 5; }, /超过/],
 ];
 for (const [name, change, error] of invalidCases) {
     test(`invalid ${name} rejects the complete import and export without changing either library`, () => {

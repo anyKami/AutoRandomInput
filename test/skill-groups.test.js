@@ -7,6 +7,16 @@ import { DND5E_SKILLS, SKILL_TEMPLATES, addSkillTemplate, createSkillTemplateGro
 const sheet = () => normalizeSkillSettings({ version: 2, pointLimit: 120, enabled: true, diceSides: 100, mode: 'every', maxChecks: 3,
     skills: [{ id: 'eye', name: '察觉', modifier: 55 }, { id: 'hide', name: '隐匿', modifier: 0 }] });
 
+test('saving an over-budget sheet keeps the player’s bonuses and chosen budget', () => {
+    const library = normalizeSkillGroups();
+    const group = createSkillGroup('侦查', sheet());
+    library.groups.push(group);
+    const changed = sheet(); changed.pointLimit = 0;
+    const saved = saveSkillGroup(library,group.id,changed);
+    assert.equal(saved.skills[0].modifier,55);
+    assert.equal(saved.pointLimit,0);
+});
+
 test('old chat skill sheets survive unchanged when the shared group library starts empty', () => {
     const old = sheet();
     assert.deepEqual(normalizeSkillGroups(), { version: 2, groups: [] });

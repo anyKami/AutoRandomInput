@@ -1,8 +1,11 @@
 import { SETTINGS_KEY, NARRATIVE_TOPICS } from './core.js';
-import { foldNarrative, narrativeConfig, narrativeId, NARRATIVE_KEY, readStatPath, saveNarrativeConfig, validateNarrativeReport } from './narrative.js';
+import { selectedExtra } from './draw-state.js';
+import { foldNarrative, hasThreadCapacity, narrativeConfig, narrativeId, NARRATIVE_KEY, readStatPath, saveNarrativeConfig, validateNarrativeReport } from './narrative.js';
 import { autoOracleState } from './oracle-auto-state.js';
 
 import { buildAdventureChronicle } from './chronicle.js';
+import { createArcFromTemplate, setArcBeat, STORY_ARC_TEMPLATES, validateStoryArc, visibleArcEvents } from './story-arc.js';
+import { mountArcEditor } from './story-arc-editor.js';
 
 const PHASES = {
     calm: ['平稳铺垫','日常、线索和关系略有优先。'],
@@ -68,7 +71,7 @@ function renderChronicle(panel, ctx, choices, legacyReport) {
 
 // Read only: the same branch gate and report validation used by the ledger.
 export function visibleTurnReports(chat, turnIndex) {
-    const turn = chat[turnIndex]?.extra?.[SETTINGS_KEY]?.narrative;
+    const turn = selectedExtra(chat[turnIndex])?.[SETTINGS_KEY]?.narrative;
     if (!turn || foldNarrative(chat, turnIndex).revision !== turn.baseRevision) return [];
     const reports = [];
     for (let i = turnIndex + 1; i < chat.length && !chat[i].is_user; i++) {
@@ -83,7 +86,7 @@ export function visibleTurnReports(chat, turnIndex) {
 
 export function mountNarrativePanel(dialog, getContext, onChange = () => {}, options = {}) {
     const panel = dialog.querySelector('#ari-narrative-panel');
-    let journalOptions = {};
+    let journalOptions = {}, arcDraft, arcSource, templateId = 'three_act';
     let view = 'home', chatIdentity, chatKey, expanded = {}, pending = false, pointerInteraction = false, correctionDrafts = new Map(), scrollByView = { home: 0, settings: 0 };
     const snapshotOpen = () => { panel.querySelectorAll('[data-story-details]').forEach(node => { expanded[node.dataset.storyDetails] = node.open; }); };
     const changeView = next => { scrollByView[view] = panel.scrollTop; snapshotOpen(); view = next; refresh({ force:true, restoreView:true }); };
@@ -91,10 +94,11 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
         const ctx = getContext();
         const key = JSON.stringify([ctx.groupId != null ? null : ctx.characterId, ctx.groupId, ctx.chatId]);
         const changedChat = ctx.chatMetadata !== chatIdentity || key !== chatKey;
+        if (changedChat) { arcDraft = undefined; arcSource = undefined; templateId = 'three_act'; }
         if (changedChat) { journalOptions = {}; chatIdentity = ctx.chatMetadata; chatKey = key; view = 'home'; expanded = {}; correctionDrafts = new Map(); scrollByView = { home:0, settings:0 }; force = true; }
         if (!force && panel.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '')) { pending = true; return; }
         pending = false; if (!changedChat && !restoreView) snapshotOpen(); const scroll = changedChat ? 0 : restoreView ? scrollByView[view] : panel.scrollTop;
-        const config = narrativeConfig(ctx), state = foldNarrative(ctx.chat, ctx.chat.length, { legacyReport: options.legacyReport }), store = ctx.extensionSettings[SETTINGS_KEY], auto = autoOracleState(ctx);
+        const config = narrativeConfig(ctx), state = foldNarrative(ctx.chat, ctx.chat.length, { legacyReport: options.legacyReport, arcConfig: config }), store = ctx.extensionSettings[SETTINGS_KEY], auto = autoOracleState(ctx);
         let baseline = structuredClone(config);
         const active = state.threads.filter(t => t.status === 'active'), other = state.threads.filter(t => t.status !== 'active');
         const save = () => {
@@ -135,6 +139,31 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 changeView('chronicle');
             }));
             panel.append(status);
+            if (state.arcState) {
+                const { beatIndex, beat, turnsInBeat, reminder } = state.arcState;
+                const arc = config.arc, progress = section('剧作弧线', arc.name);
+                const steps = el('ol', null, 'ari-arc-steps');
+                for (const [i, item] of arc.beats.entries()) {
+                    const step = el('li', item.title);
+                    if (i === beatIndex) step.setAttribute('aria-current','step');
+                    steps.append(step);
+                }
+                const scene = data(beat.sceneGroupId);
+                progress.append(steps, el('p',beat.tone), el('p','本幕已进行 ' + turnsInBeat + ' / ' + beat.suggestedTurns + ' 轮 · 张力 ' + beat.tensionMin + '～' + beat.tensionMax + ' · ' + (scene?.name ?? '沿用聊天场景组')));
+                if (reminder) progress.append(el('span',reminder,'ari-story-badge'));
+                const controls = el('div',null,'ari-story-actions');
+                for (const [offset,label] of [[-1,'上一幕'],[1,'下一幕']]) {
+                    const next = beatIndex + offset;
+                    const move = button(label,() => {
+                        if (!arc.beats[next]) return;
+                        if (setArcBeat(ctx.chat, next, arc.beats[next].title, arc)) void ctx.saveChat();
+                        else { config.arcStartIndex = next; save(); }
+                        refresh({force:true});
+                    });
+                    move.disabled = !arc.beats[next]; controls.append(move);
+                }
+                progress.append(controls); panel.append(progress);
+            }
             if (config.pacingEnabled) {
                 const { tension, phase } = state.pacing, [label, hint] = PHASES[phase];
                 const meter = el('progress'); meter.max = 100; meter.value = tension;
@@ -143,10 +172,11 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 pacing.append(el('span', label + ' · ' + tension + ' / 100','ari-story-badge'), meter);
                 panel.append(pacing);
             }
-            const limits = `剧情推动 ${config.quietNext ? 0 : config.eventBudget} 条、氛围描写 ${config.detailBudget} 条`;
+            const limitText = value => value === null ? '不限' : ` ${value} 条`;
+            const limits = `剧情推动${limitText(config.quietNext ? 0 : config.eventBudget)}、氛围描写${limitText(config.detailBudget)}`;
             const nextText = !config.enabled ? `剧情增强已关闭，当前不使用剧情增强调度；开启后的上限为${limits}。`
                 : !store.enabled ? `随机指令总开关已关闭，本次不发送随机指令；开启后的上限为${limits}。`
-                    : `最多向 AI 发送${limits}指令。骰点和条件可能减少实际数量；是否采用由 AI 判断，固定要求另计。`;
+                    : `本轮指令上限为${limits}。实际数量取决于骰点和条件，固定要求另计。`;
             const next = section('下一次发送', nextText);
             next.append(el('p', config.quietNext ? '下一次暂停已开启，仅下一次成功发送生效；氛围描写和固定要求仍按原规则处理。' : '可仅在下一次成功发送时暂停随机剧情推动，氛围描写和固定要求仍按原规则处理。', 'ari-story-help'));
             next.append(button(config.quietNext ? '取消下一次暂停' : '下一次暂停随机剧情推动', () => { config.quietNext = !config.quietNext; save(); refresh({force:true}); })); panel.append(next);
@@ -154,7 +184,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             blocks.append(el('p', '屏蔽后的 5 次成功发送内不会选择该主题，可随时撤销。', 'ari-story-help'));
             const blockGrid = el('div', null, 'ari-story-topic-grid');
             for (const topic of NARRATIVE_TOPICS.filter(t => t !== 'general')) { const n = config.blockedTopics[topic] ?? 0; blockGrid.append(button(n ? `${TOPICS[topic]} · 剩余 ${n} 次 · 撤销` : `屏蔽${TOPICS[topic]}`, () => { if (n) delete config.blockedTopics[topic]; else config.blockedTopics[topic] = 5; save(); refresh({force:true}); })); } blocks.append(blockGrid); panel.append(blocks);
-            const stories = section(`活跃故事（${active.length}/3）`, 'AI 根据正文记录，不代表自动语义核验。');
+            const stories = section(`活跃故事（${active.length}/${config.activeThreadLimit ?? '不限'}）`, 'AI 根据正文记录，不代表自动语义核验。');
             const renderThread = thread => {
                 const box = el('article', null, 'ari-story-thread'); box.append(el('h4', thread.title)); box.append(el('span', {active:'活跃',paused:'已暂停',completed:'已结束'}[thread.status], 'ari-story-badge')); box.append(el('p', `未解决：${thread.question}`));
                 if (thread.facts.length) box.append(el('p', `最近进展：${thread.facts.at(-1).fact}`));
@@ -162,11 +192,15 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 history.append(el('p', `起因：${thread.cause}${thread.causeUserCorrected ? '（用户纠正）' : thread.evidence ? `（证据：${thread.evidence}）` : ''}`));
                 thread.facts.forEach(f => history.append(el('p', `${f.user ? '用户纠正' : 'AI 根据正文记录'}：${f.fact}${f.evidence ? `（证据：${f.evidence}）` : ''}`))); box.append(history);
                 const action = (type, fact, target) => {
-                    if (type === 'resume' && foldNarrative(ctx.chat).threads.filter(t => t.status === 'active').length >= 3) { globalThis.toastr?.warning('最多同时活跃 3 条故事线。'); return; }
+                    const limit = narrativeConfig(ctx).activeThreadLimit;
+                    if (type === 'resume' && !hasThreadCapacity(foldNarrative(ctx.chat).threads, limit)) {
+                        globalThis.toastr?.warning(`当前最多同时活跃 ${limit} 条故事线，可在剧情设置中调整。`); return;
+                    }
                     const index = ctx.chat.findLastIndex(m => !m.is_user && !m.is_system), reply = ctx.chat[index]; if (!reply) { globalThis.toastr?.warning('请先等待一条 AI 回复。'); return; }
                     reply.extra ??= {}; const saved = reply.extra[NARRATIVE_KEY] ??= { uid:narrativeId(), swipes:{} }, swipe = String(reply.swipe_id ?? 0), entry = saved.swipes[swipe] ??= {};
                     const baseRevision = foldNarrative(ctx.chat, index + 1).revision;
-                    (entry.actions ??= []).push({ type, threadId:thread.id, baseRevision, ...(fact ? { fact, ...(['cause','question'].includes(target) ? {target} : {factIndex:Number(target)}) } : {}) });
+                    (entry.actions ??= []).push({ type, threadId:thread.id, baseRevision, ...(type === 'resume' ? {activeThreadLimit:limit} : {}),
+                        ...(fact ? { fact, ...(['cause','question'].includes(target) ? {target} : {factIndex:Number(target)}) } : {}) });
                     if (type === 'correct') correctionDrafts.delete(thread.id); void ctx.saveChat(); refresh({force:true});
                 };
                 const controls = el('div', null, 'ari-story-actions');
@@ -181,10 +215,10 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             };
             if (!active.length) stories.append(el('p', '暂无活跃故事。')); else active.forEach(t => stories.append(renderThread(t)));
             if (other.length) { const archived = details(`暂停或已结束（${other.length}）`, 'archived', expanded.archived); other.forEach(t => archived.append(renderThread(t))); stories.append(archived); } panel.append(stories);
-            const last = section('上次发送'); const turnIndex = ctx.chat.findLastIndex(m => m.is_user && m.extra?.[SETTINGS_KEY]?.narrative);
+            const last = section('上次发送'); const turnIndex = ctx.chat.findLastIndex(m => m.is_user && selectedExtra(m)?.[SETTINGS_KEY]?.narrative);
             if (turnIndex < 0) last.append(el('p', '还没有剧情增强发送记录。'));
-            else { const record = ctx.chat[turnIndex].extra[SETTINGS_KEY], reports = visibleTurnReports(ctx.chat, turnIndex), uses = reports.flatMap(r => r.uses);
-                const injectionStatus = record.narrative.injected ? '指令已注入' : record.narrative.promptInjectionVersion === 1 && record.narrative.prompt && !record.narrative.promptSuppressed ? '剧情记录协议已注入，本轮无指令' : '未注入';
+            else { const record = selectedExtra(ctx.chat[turnIndex])[SETTINGS_KEY], reports = visibleTurnReports(ctx.chat, turnIndex), uses = reports.flatMap(r => r.uses);
+                const injectionStatus = record.narrative.injected ? '指令已注入' : record.narrative.tonePrompt ? '本幕导演基调已注入，本轮无指令' : record.narrative.promptInjectionVersion === 1 && record.narrative.prompt && !record.narrative.promptSuppressed ? '剧情记录协议已注入，本轮无指令' : '未注入';
                 last.append(el('p', `${injectionStatus}；${reports.length ? `已收到 ${reports.length} 条有效 AI 回报` : '尚未确认采用情况'}`));
                 const sent = (record.rolls ?? []).filter(roll => record.narrative.injected && ['selected','persistent'].includes(roll.reason));
                 if (!sent.length) last.append(el('p', '本次没有发送随机指令。', 'ari-story-help'));
@@ -193,16 +227,52 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 for (const roll of record.rolls ?? []) { const result = uses.filter(use => use.candidateId === roll.candidateId), labels = [...new Set(result.map(use => use.status === 'adopted' ? 'AI 报告采用' : 'AI 报告未采用'))]; list.append(el('p', `${roll.ruleName || '未命名指令'} · d${roll.sides ?? '?'} = ${roll.result ?? '未投'} · ${REASONS[roll.reason] ?? '未记录筛选原因'}${roll.deckReshuffled ? ' · 已自动洗牌' : ''} · ${roll.command || '无指令'}${labels.length ? ` · ${labels.join('、')}` : ['selected','persistent'].includes(roll.reason) ? ' · 尚未确认' : ''}`)); } last.append(list);
             } panel.append(last);
         } else {
-            const groups = section('随机指令来源', '两组共享指令库。场景过期后暂停场景组，平时使用的指令继续生效。');
-            for (const [key, title, help] of [['longGroupId','平时使用的随机指令','适合这张角色卡长期使用，切换场景后仍参与抽取；自动生成不会覆盖此组。绑定不会改变随机指令页的选择。'],['sceneGroupId','当前场景追加的随机指令（可选）','补充当前剧情，与平时使用的组一起抽取并共享数量上限；自动生成会更新此组。不能与平时使用的组相同。']]) {
+            const arcCard = section('剧作弧线');
+            const toggle = el('input'); toggle.type = 'checkbox'; toggle.checked = config.arcEnabled;
+            const startArc = () => {
+                if (config.arcEnabled && config.arc && setArcBeat(ctx.chat,0,config.arc.beats[0].title,config.arc,true)) void ctx.saveChat();
+            };
+            toggle.addEventListener('change', () => {
+                config.arcEnabled = toggle.checked;
+                if (config.arcEnabled && config.arc && !state.arcState && !visibleArcEvents(ctx.chat).some(e => e.arcId === config.arc.id)) startArc();
+                save();
+            });
+            const templates = el('select');
+            for (const [id, arc] of Object.entries(STORY_ARC_TEMPLATES)) templates.append(new Option(arc.name,id));
+            templates.value = templateId; templates.addEventListener('change', () => { templateId = templates.value; });
+            arcCard.append(named('启用剧作弧线（按幕次自动调节基调、张力与主题）',toggle),
+                named('内置弧线模板',templates), button('载入选中模板',() => {
+                    config.arc = createArcFromTemplate(templateId); config.arcStartIndex = 0;
+                    startArc(); save(); refresh({force:true});
+                }), button('✦ 神谕定制专属弧线',() => options.openArcOracle?.()));
+            if (config.arc) {
+                const source = JSON.stringify(config.arc);
+                if (source !== arcSource) { arcSource = source; arcDraft = structuredClone(config.arc); }
+                const editor = details('编辑「' + config.arc.name + '」的幕次','arc-editor',expanded['arc-editor']);
+                const fields = el('div'), message = el('p','','ari-story-error');
+                mountArcEditor(fields, arcDraft, store.groups, () => { message.textContent = ''; });
+                editor.append(fields, message, button('保存弧线修改', () => {
+                    try { config.arc = validateStoryArc(arcDraft); }
+                    catch (error) { message.textContent = error.message; return; }
+                    save(); refresh({force:true});
+                }));
+                arcCard.append(editor);
+            }
+            panel.append(arcCard);
+            const groups = section('随机指令来源', '从组库选择本聊天使用的指令。自动生成默认使用独立组，也可在自动生成设置中指定追加或替换的组。');
+            for (const [key, title, help] of [['longGroupId','平时使用的随机指令','适合角色卡长期使用，切换场景后仍参与抽取。绑定不会改变随机指令页的选择。'],['sceneGroupId','当前场景追加的随机指令（可选）','与平时组共享每轮数量上限。本幕指定了有效组时优先使用该组，同一组每轮只抽一次。']]) {
                 const groupCard = el('div', null, 'ari-story-group'); groupCard.append(el('h4', title), el('p', help, 'ari-story-help'));
                 const select = el('select'); select.append(new Option(key === 'sceneGroupId' ? '不绑定' : '请选择','')); store.groups.forEach(group => select.append(new Option(group.name, group.id)));
                 if (config[key] && !data(config[key])) select.append(new Option('已删除的配置组（暂停）',config[key])); select.value = config[key] ?? '';
-                const message = el('p', '', 'ari-story-error'); select.addEventListener('change', () => { const otherId = key === 'longGroupId' ? config.sceneGroupId : config.longGroupId; if (select.value && select.value === otherId) { select.value = config[key] ?? ''; message.textContent = '两组不能相同，请选择其他组。'; return; } config[key] = select.value || null; if (key === 'sceneGroupId') config.sceneGroupRevision = select.value ? config.sceneRevision : null; save(); refresh({force:true}); });
+                select.addEventListener('change', () => {
+                    config[key] = select.value || null;
+                    if (key === 'sceneGroupId') config.sceneGroupRevision = config[key] ? config.sceneRevision : null;
+                    save(); refresh({force:true});
+                });
                 const available = config[key] && data(config[key]);
                 const groupStatus = !config[key] ? '未绑定' : !available ? '配置组已删除，已停用' : key === 'sceneGroupId' && (config.sceneGroupRevision !== config.sceneRevision || sceneChanged) ? '已停用，当前场景不会抽取' : key === 'sceneGroupId' && config.scenePath && sceneValue === undefined ? '场景变量未就绪，状态待确认' : '可用';
                 const groupPicker = named('选择配置', select); select.setAttribute('aria-label', title);
-                groupCard.append(groupPicker, el('p', `当前选择：${available ? available.name : config[key] ? '配置组已删除' : '未绑定'}`, 'ari-story-group-name'), el('p', `状态：${groupStatus}`, 'ari-story-help'), message);
+                groupCard.append(groupPicker, el('p', `当前选择：${available ? available.name : config[key] ? '配置组已删除' : '未绑定'}`, 'ari-story-group-name'), el('p', `状态：${groupStatus}`, 'ari-story-help'));
                 if (key === 'sceneGroupId' && available && (config.sceneGroupRevision !== config.sceneRevision || sceneChanged)) groupCard.append(button('重新启用本场景指令', () => { if (sceneChanged) { config.sceneValue = structuredClone(sceneValue); config.sceneRevision = narrativeId(); } config.sceneGroupRevision = config.sceneRevision; save(); refresh({force:true}); }));
                 const group = data(config[key]); if (group) { const inspect = details('查看组内容（只读）', `group:${key}`, expanded[`group:${key}`]); group.rules.forEach(rule => { const part = el('div'); part.append(el('strong', `${rule.name} · d${rule.diceSides}${rule.enabled ? '' : ' · 已暂停'}`)); const commands = rule.diceSides === 100 ? rule.ranges.map(row => `${row.range}：${row.command}`) : rule.commands.slice(0, rule.diceSides).filter(Boolean); commands.forEach(command => part.append(el('p', command))); inspect.append(part); }); groupCard.append(inspect); }
                 groups.append(groupCard);
@@ -211,8 +281,34 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             const pacing = el('input'); pacing.type = 'checkbox'; pacing.checked = config.pacingEnabled;
             pacing.addEventListener('change', () => { config.pacingEnabled = pacing.checked; save(); });
             groups.append(named('启用动态张力曲线（自动调节高潮与喘息节奏）', pacing));
-            const limits = section('每次发送的数量上限', '这是最多发送给 AI 的指令数量，不代表一定发生，也不是 AI 采用数量；固定要求另计。');
-            for (const [key, title, help] of [['eventBudget','剧情推动指令','例如出现线索、关系变化、遇到阻碍；上限为 2 时最多发送两条。'],['detailBudget','氛围描写指令','例如环境声音、天气、人物神态；上限为 1 时最多发送一条。']]) { const select = el('select'); for (let n = 0; n <= 3; n++) select.append(new Option(String(n), String(n))); select.value = String(config[key]); select.addEventListener('change', () => { config[key] = Number(select.value); save(); }); limits.append(named(`${title}上限`, select, help)); } panel.append(limits);
+            const limits = section('剧情容量与筛选', '数量上限可留空表示不限，填 0 表示停止新增。指令预算由各组共享，固定要求另计。');
+            for (const [key, label, help] of [
+                ['activeThreadLimit','活跃故事线上限','新建和恢复时生效，调低上限会保留已有活跃线。'],
+                ['eventBudget','剧情推动指令上限','每轮最多发送的剧情推动指令数。'],
+                ['detailBudget','氛围描写指令上限','每轮最多发送的氛围描写指令数。'],
+                ['topicCooldownTurns','主题冷却轮数','已分类的剧情推动指令触发后，间隔多少个用户轮才能再次触发；0 表示关闭。'],
+            ]) {
+                const input = el('input'), unlimited = key !== 'topicCooldownTurns';
+                input.type = 'number'; input.min = '0'; input.step = '1'; input.required = !unlimited;
+                input.value = config[key] ?? ''; if (unlimited) input.placeholder = '不限';
+                input.addEventListener('change', () => {
+                    const raw = input.value.trim(), value = raw === '' ? null : Number(raw);
+                    if (input.validity?.badInput || (value === null ? !unlimited : !Number.isSafeInteger(value) || value < 0)) {
+                        input.value = config[key] ?? '';
+                        globalThis.toastr?.warning('请输入大于等于 0 的整数。');
+                        return;
+                    }
+                    config[key] = value; save();
+                });
+                limits.append(named(label,input,help));
+            }
+            for (const [key, label] of [['dedupeTopics','每轮同一主题只选一条'],['dedupeThreads','每轮同一故事线只选一条'],
+                ['showMechanics','允许正文写出骰点、DC、故事线状态和幕次术语']]) {
+                const input = el('input'); input.type = 'checkbox'; input.checked = config[key];
+                input.addEventListener('change', () => { config[key] = input.checked; save(); });
+                limits.append(named(label,input));
+            }
+            panel.append(limits);
             const prefs = section('生成指令时的内容要求', '例如：多一些日常互动，少一些冲突。下次手动或自动生成时生效，不会立即改变现有指令或概率。');
             const input = el('textarea'); input.rows = 4; input.placeholder = '例如：多一些日常互动，少一些冲突'; input.value = config.preferences; input.addEventListener('input', () => { config.preferences = input.value; save(); }); prefs.append(named('内容要求', input));
             const prefGrid = el('div', null, 'ari-story-topic-grid');

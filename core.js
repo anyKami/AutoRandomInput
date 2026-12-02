@@ -1,4 +1,4 @@
-import { SETTINGS_KEY, collectDrawState } from './draw-state.js';
+import { SETTINGS_KEY, collectDrawState, selectedExtra } from './draw-state.js';
 
 export { SETTINGS_KEY };
 export const THEMES = { navy: '深海蓝', graphite: '石墨黑', forest: '森林绿', plum: '暮紫', paper: '暖白' };
@@ -6,6 +6,26 @@ export const DICE_SIDES = [...Array.from({ length: 10 }, (_, index) => index + 1
 export const MAX_COMMANDS = 20;
 
 export const NARRATIVE_TOPICS = ['daily', 'relationship', 'clue', 'opportunity', 'obstacle', 'conflict', 'callback', 'atmosphere', 'general'];
+export const SKILL_CONDITION_OUTCOMES = Object.freeze({
+    critical_failure: '大失败', critical_success: '大成功', failure: '任意失败', pass: '任意通过',
+});
+
+export function checkSkillCondition(condition, skillTurn, passiveSkill) {
+    if (condition?.type !== 'skill' || (condition.skillName !== undefined && typeof condition.skillName !== 'string')) return false;
+    const name = condition.skillName?.trim();
+    const matches = result => {
+        if (!result || (name && result.name?.trim() !== name)) return false;
+        switch (condition.outcome) {
+        case 'critical_failure': return result.critical === 'failure';
+        case 'critical_success': return result.critical === 'success';
+        case 'failure': return result.passed === false;
+        case 'pass': return result.passed === true;
+        default: return false;
+        }
+    };
+    return (Array.isArray(skillTurn?.results) && skillTurn.results.some(matches)) ||
+        (condition.includePassive === true && matches(passiveSkill));
+}
 
 // Metadata lives next to the old string slots so existing configurations and
 // integrations can continue treating commands as strings.
@@ -244,11 +264,20 @@ export function drawRule(rule, history, random = Math.random) {
     return { roll, command, metadata: slot?.metadata };
 }
 
-export function createRollRecord(settings, random = Math.random, drawState) {
+export function createRollRecord(settings, random = Math.random, drawState, skillContext = {}) {
     const group = activeGroup(settings);
     const commands = [];
     const rolls = group.rules.filter(rule => rule.enabled).map(rule => {
         const { roll, command, metadata } = drawRule(rule, drawState?.get(rule.id), random);
+        const conditions = metadata?.conditions?.filter(condition => condition?.type === 'skill');
+        if (!roll.skipped && conditions?.length) {
+            roll.skillConditions = structuredClone(conditions);
+            if (!conditions.every(condition => checkSkillCondition(condition, skillContext.skills, skillContext.passiveSkill))) {
+                roll.reason = 'conditions';
+                roll.skipped = true;
+                roll.deckReshuffled = false;
+            }
+        }
         if (!roll.skipped) {
             commands.push(settings.includeRollResult ? `${command}\n（投掷结果：d${rule.diceSides} = ${roll.result}）` : command);
             roll.onceTriggered = metadata?.once === true;
@@ -260,14 +289,14 @@ export function createRollRecord(settings, random = Math.random, drawState) {
 }
 
 export function hasStatefulDraw(record) {
-    return record?.rolls?.some(roll => roll.drawMode === 'deck' || roll.onceTriggered || roll.reason === 'once_used');
+    return record?.rolls?.some(roll => roll.drawMode === 'deck' || roll.onceTriggered || roll.reason === 'once_used' || roll.skillConditions?.length);
 }
 
 export function clearPreviousBlocks(chat, messageId, passiveOnly = false) {
     const changedIds = [];
     chat.forEach((old, index) => {
         if (index === messageId || !old?.is_user || old.is_system) return;
-        const previous = old.extra?.[SETTINGS_KEY];
+        const previous = selectedExtra(old)?.[SETTINGS_KEY];
         if (passiveOnly && !previous?.passiveSkill?.injected) return;
         const cleaned = replaceBlock(old.mes, previous);
         if (cleaned === old.mes) return;
@@ -278,7 +307,8 @@ export function clearPreviousBlocks(chat, messageId, passiveOnly = false) {
         }
         previous.block = '';
         previous.display = '';
-        delete old.extra.token_count;
+        delete old.extra?.token_count;
+        delete selectedExtra(old)?.token_count;
         changedIds.push(index);
     });
     return changedIds;
@@ -287,7 +317,7 @@ export function clearPreviousBlocks(chat, messageId, passiveOnly = false) {
 export function processMessage(chat, messageId, settings, random = Math.random, preparedRecord = null, recordFactory = null) {
     const message = chat[messageId];
     if ((!settings.enabled && !preparedRecord && !recordFactory) || !message?.is_user || message.is_system ||
-        typeof message.mes !== 'string' || !message.mes.trim() || message.extra?.[SETTINGS_KEY]) return null;
+        typeof message.mes !== 'string' || !message.mes.trim() || selectedExtra(message)?.[SETTINGS_KEY]) return null;
 
     const record = preparedRecord ? { ...preparedRecord } : recordFactory ? recordFactory()
         : createRollRecord(settings, random, collectDrawState(chat, messageId));
@@ -299,10 +329,17 @@ export function processMessage(chat, messageId, settings, random = Math.random, 
     }
     const changedIds = clearPreviousBlocks(chat, messageId);
 
-    message.extra ??= {};
-    message.extra[SETTINGS_KEY] = record;
+    const extra = selectedExtra(message) ?? {};
+    const swipe = message.swipe_info?.[message.swipe_id ?? 0];
+    if (swipe) swipe.extra = extra;
+    extra[SETTINGS_KEY] = record;
+    // Keep other extensions' live fields and leave inactive swipe objects untouched.
+    message.extra = !message.extra || message.extra === extra ? extra : { ...message.extra, [SETTINGS_KEY]: record };
     if (!preparedRecord) message.mes += record.block;
-    if (record.block) delete message.extra.token_count;
+    if (record.block) {
+        delete message.extra.token_count;
+        delete extra.token_count;
+    }
     changedIds.push(messageId);
     return { changedIds, record };
 }
@@ -311,7 +348,7 @@ export function removeLegacyMarkers(chat) {
     const changedIds = [];
     chat.forEach((message, index) => {
         if (!message?.is_user || message.is_system) return;
-        const record = message.extra?.[SETTINGS_KEY];
+        const record = selectedExtra(message)?.[SETTINGS_KEY];
         if (!record?.block) return;
         const visible = record.block.match(/^\n\n<!-- ARI:([^\s>]+) -->([\s\S]*)\n<!-- \/ARI:\1 -->$/);
         const hidden = record.block.match(/^\n\n<!-- ARI:([^\s>]+)\n([\s\S]*)\n\/ARI:\1 -->$/);
@@ -322,7 +359,8 @@ export function removeLegacyMarkers(chat) {
         message.mes = cleaned;
         record.block = block;
         record.display = visible ? block : '';
-        delete message.extra.token_count;
+        delete message.extra?.token_count;
+        delete selectedExtra(message)?.token_count;
         changedIds.push(index);
     });
     return changedIds;
