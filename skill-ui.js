@@ -3,6 +3,7 @@ import { SKILL_SETTINGS_KEY, defaultSkillModifier, minSkillModifier, newSkillId,
 import { SKILL_GROUPS_KEY, SKILL_TEMPLATES, addSkillTemplate, createSkillGroup, loadSkillGroup, saveSkillGroup,
     skillGroupMatches, uniqueSkillGroupName } from './skill-groups.js';
 import { narrativeConfig, saveNarrativeConfig } from './narrative.js';
+import { SETTINGS_KEY, selectedExtra } from './draw-state.js';
 
 export function mountSkillUI(dialog, getContext, service) {
     const $ = selector => dialog.querySelector(selector);
@@ -182,7 +183,11 @@ export function mountSkillUI(dialog, getContext, service) {
         renderList($('#ari-skill-pending'), state.selection.checks.map(check => ({ title: `${check.name} · DC ${check.dc}${dcOffset ? ` → ${check.dc + dcOffset}` : ''}`,
             detail: `${check.action}\n条件：${check.conditions}` })), '暂无待检定技能');
         const chat = getContext().chat;
-        const latestTurn = chat.findLast(message => message.is_user && message.extra?.auto_random_input?.skills)?.extra.auto_random_input.skills;
+        const latestUserRecord = key => {
+            const message = chat.findLast(item => item?.is_user && !item.is_system && selectedExtra(item)?.[SETTINGS_KEY]?.[key]);
+            return selectedExtra(message)?.[SETTINGS_KEY]?.[key];
+        };
+        const latestTurn = latestUserRecord('skills');
         const recent = service.recent();
         const legacy = recent.turn?.request.version !== SKILL_VERSION;
         renderList($('#ari-skill-results'), (recent.turn?.results ?? []).map(result => {
@@ -196,7 +201,7 @@ export function mountSkillUI(dialog, getContext, service) {
             };
         }), '尚无检定结果');
         $('#ari-skill-last-note').textContent = [...(latestTurn?.issues ?? []), ...recent.issues].join('\n');
-        const passive = chat.findLast(message => message?.is_user && !message.is_system && message.extra?.auto_random_input?.passiveSkill)?.extra.auto_random_input.passiveSkill;
+        const passive = latestUserRecord('passiveSkill');
         renderList($('#ari-passive-result'), passive ? [{ title: `${passive.name} · ${skillOutcome(passive)}`, passed: passive.passed,
             detail: `${skillFormula(passive)}\n${passive.injected ? '已发送直觉提示' : '未发送直觉提示'}` }] : [], '当前分支尚无被动暗骰');
         renderStatistics(config);

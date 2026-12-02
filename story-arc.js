@@ -105,6 +105,12 @@ function branchHash(previous, message) {
     return hash >>> 0;
 }
 
+function correctedBeat(previous, action) {
+    // Replacing the first node of a newly enabled arc still starts that arc here.
+    return previous?.activation && previous.arcId === action.arcId
+        ? {...action, activation:true} : action;
+}
+
 export function setArcBeat(chat, beatIndex, beatTitle, arc, activation = false) {
     const message = chat.findLast(m => m && !m.is_system);
     if (!message || !Number.isInteger(beatIndex) || beatIndex < 0 || (arc && !arc.beats[beatIndex])) return false;
@@ -117,7 +123,14 @@ export function setArcBeat(chat, beatIndex, beatTitle, arc, activation = false) 
         prefix:visible.reduce(branchHash, 2166136261), ...(activation ? {activation:true} : {}),
         ...(arc ? {arcId:arc.id, beatId:arc.beats[beatIndex].id} : {}) };
     const lists = [message.extra, info?.extra ?? message.extra].map(extra => extra[ARC_ACTIONS_KEY] ??= []);
-    for (const list of new Set(lists)) list.push(action);
+    for (const list of new Set(lists)) {
+        const last = list.at(-1);
+        if (last?.prefix === action.prefix && Number(last.swipe) === swipe) {
+            list[list.length - 1] = correctedBeat(last, action);
+        } else {
+            list.push(action);
+        }
+    }
     return true;
 }
 
@@ -131,10 +144,12 @@ export function visibleArcEvents(chat, until = chat.length) {
         prefix = branchHash(prefix, m);
         if (m.is_user) turns++;
         const swipe = m.swipe_id ?? 0, extra = m.swipe_info?.[swipe]?.extra ?? m.extra;
+        let finalBeat;
         for (const action of extra?.[ARC_ACTIONS_KEY] ?? []) {
             if (Number(action?.swipe) === swipe && Number.isInteger(action.beatIndex) && (action.prefix == null || action.prefix === prefix))
-                events.push({...action,index,atTurn:turns});
+                finalBeat = correctedBeat(finalBeat, action);
         }
+        if (finalBeat) events.push({...finalBeat,index,atTurn:turns});
     }
     return events;
 }

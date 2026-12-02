@@ -1,7 +1,7 @@
 import { SETTINGS_KEY, NARRATIVE_TOPICS } from './core.js';
 import { selectedExtra } from './draw-state.js';
 import { foldNarrative, hasThreadCapacity, narrativeConfig, narrativeId, NARRATIVE_KEY, readStatPath, saveNarrativeConfig, validateNarrativeReport } from './narrative.js';
-import { autoOracleState } from './oracle-auto-state.js';
+import { autoOracleState, effectiveRandomSettings } from './oracle-auto-state.js';
 
 import { buildAdventureChronicle } from './chronicle.js';
 import { createArcFromTemplate, setArcBeat, STORY_ARC_TEMPLATES, validateStoryArc, visibleArcEvents } from './story-arc.js';
@@ -126,7 +126,9 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             renderChronicle(panel, ctx, journalOptions, options.legacyReport);
         } else if (view === 'home') {
             const status = section('运行状态');
-            const scene = !config.sceneGroupId ? '未绑定' : !data(config.sceneGroupId) ? '配置组已删除，暂停' : config.sceneGroupRevision !== config.sceneRevision ? '已过期，暂停' : config.scenePath && sceneValue === undefined ? '场景变量未就绪，状态待确认' : sceneChanged ? '场景已变化，发送时暂停' : '当前场景有效';
+            const scene = !config.sceneGroupId
+                ? (store.enabled && effectiveRandomSettings(ctx).autoNarrativeGroupId ? '自动专用组有效' : '未绑定')
+                : !data(config.sceneGroupId) ? '配置组已删除，暂停' : config.sceneGroupRevision !== config.sceneRevision ? '已过期，暂停' : config.scenePath && sceneValue === undefined ? '场景变量未就绪，状态待确认' : sceneChanged ? '场景已变化，发送时暂停' : '当前场景有效';
             const toggles = el('div', null, 'ari-story-toggles');
             for (const [key, label] of [['enabled','启用剧情增强'],['threadsEnabled','记录故事后续']]) { const input = el('input'); input.type = 'checkbox'; input.checked = config[key]; input.addEventListener('change', () => { config[key] = input.checked; save(); refresh({force:true}); }); const field = el('label'); field.append(input, document.createTextNode(label)); toggles.append(field); }
             status.append(toggles);

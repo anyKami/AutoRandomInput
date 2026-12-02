@@ -274,6 +274,121 @@ for (const appendMode of [false, true]) test(`deck-only Oracle refills once afte
     assert.equal(h.store.groups.length, appendMode ? 1 : 2);
 });
 
+async function startPendingRefill(h, appendMode = false) {
+    await h.start(99, '', { ...deckParameters, appendMode });
+    const pending = deferred();
+    h.setRun(() => pending.promise);
+    addDraw(h);
+    const id = addDraw(h);
+    await h.emit('MESSAGE_SENT', id); await tick();
+    assert.equal(h.requests.length, 2);
+    return { id, pending };
+}
+
+for (const appendMode of [false, true]) test(`continuing to draw while a refill runs applies one new batch (append: ${appendMode})`, async () => {
+    const h = deckFixture();
+    const { pending } = await startPendingRefill(h, appendMode);
+    await h.emit('MESSAGE_SENT', addDraw(h));
+    await h.receive();
+    const queuedAnother = h.controller.pending;
+    pending.resolve(JSON.stringify(autoBundle({ ...deckParameters, command: '已补货' }))); await tick();
+    assert.equal(queuedAnother, false, 'the running refill already covers the depleted batch');
+    assert.equal(h.requests.length, 2);
+    const rules = appendMode ? h.controller.state().appendRules : activeGroup(effectiveRandomSettings(h.ctx)).rules;
+    assert.equal(rules[0].commands[0], '已补货');
+});
+
+test('editing the triggering message leaves its in-flight refill on the same swipe', async () => {
+    const h = deckFixture();
+    const { id, pending } = await startPendingRefill(h);
+    h.ctx.chat[id].mes = '修正措辞';
+    await h.emit('MESSAGE_EDITED', id);
+    pending.resolve(JSON.stringify(autoBundle({ ...deckParameters, command: '编辑后补货' }))); await tick();
+    assert.equal(activeGroup(effectiveRandomSettings(h.ctx)).rules[0].commands[0], '编辑后补货');
+    assert.equal(h.requests.length, 2);
+});
+
+test('a dedicated refill survives selecting and binding a different ordinary group while it runs', async () => {
+    const h = deckFixture();
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, sceneRevision: 'market' };
+    await h.start(99, '', deckParameters);
+    const deck = h.store.groups.find(group => group.id === h.controller.state().groupId);
+    const response = deferred();
+    h.setRun(() => response.promise);
+    for (let turn = 0; turn < 2; turn++) {
+        const record = prepareNarrativeTurn(effectiveRandomSettings(h.ctx), narrativeConfig(h.ctx), foldNarrative(h.ctx.chat), () => 0);
+        const id = h.ctx.chat.push({ is_user: true, mes: '继续', extra: { [SETTINGS_KEY]: record } }) - 1;
+        await h.emit('MESSAGE_SENT', id);
+    }
+    await tick();
+    assert.equal(h.requests.length, 2);
+    const ordinary = createGroup('玩家的普通组');
+    h.store.groups.push(ordinary);
+    selectRandomGroup(h.ctx, ordinary.id);
+    h.ctx.chatMetadata[NARRATIVE_KEY].longGroupId = ordinary.id;
+    await h.send('查看笔记');
+    response.resolve(JSON.stringify(autoBundle({ ...deckParameters, command: '新一批牌' })));
+    await tick();
+    assert.equal(deck.rules[0].commands[0], '新一批牌');
+    assert.equal(effectiveRandomSettings(h.ctx).activeGroupId, ordinary.id);
+    assert.equal(h.requests.length, 2);
+});
+
+test('a late append refill preserves a newer overlay with the same rule IDs and inventory', async () => {
+    const h = deckFixture();
+    const { pending } = await startPendingRefill(h, true);
+    const newer = structuredClone(h.controller.state().appendRules);
+    newer[0].commands[0] = '保留较新的指令';
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY].appendRules = newer;
+    pending.resolve(JSON.stringify(autoBundle(deckParameters))); await tick();
+    assert.deepEqual(h.controller.state().appendRules, newer);
+});
+
+test('an invalid reply for a superseded refill cannot replace the newer result status', async () => {
+    const h = deckFixture();
+    const { pending } = await startPendingRefill(h, true);
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY].appendRules[0].commands[0] = '新生成的指令';
+    const lastResult = { kind: 'success', message: '新牌库已保存', at: 123 };
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY].lastResult = lastResult;
+    pending.resolve('无效回复'); await tick();
+    assert.deepEqual(h.controller.state().lastResult, lastResult);
+});
+
+test('draws handled during a failed refill do not cause a retry on the next ordinary message', async () => {
+    const h = deckFixture();
+    const { pending } = await startPendingRefill(h);
+    await h.emit('MESSAGE_SENT', addDraw(h));
+    pending.resolve('无效回复'); await tick();
+    assert.equal(h.controller.state().lastResult.kind, 'error');
+    await h.send('暂时不抽牌'); await tick();
+    assert.equal(h.requests.length, 2);
+});
+
+for (const change of ['selected group', 'selected swipe', 'automatic mode', 'deck trigger']) test(`in-flight refill preserves the deck after changing ${change}`, async () => {
+    const h = deckFixture();
+    const { id, pending } = await startPendingRefill(h);
+    const group = activeGroup(effectiveRandomSettings(h.ctx)), previous = structuredClone(group.rules);
+    if (change === 'selected group') selectRandomGroup(h.ctx, h.store.groups[0].id);
+    if (change === 'selected swipe') h.ctx.chat[id].swipe_id = 1;
+    if (change === 'automatic mode') h.controller.stop();
+    if (change === 'deck trigger') h.controller.update({ triggerMode: 'floor' });
+    pending.resolve(JSON.stringify(autoBundle(deckParameters))); await tick();
+    assert.deepEqual(group.rules, previous);
+});
+
+test('a queued refill rechecks its exact inventory before requesting', async () => {
+    const h = deckFixture();
+    await h.start(99, '', deckParameters);
+    await h.emit('GENERATION_STARTED', 'normal', {}, false);
+    addDraw(h);
+    await h.emit('MESSAGE_SENT', addDraw(h));
+    assert.equal(h.controller.pending, true);
+    addDraw(h);
+    await h.emit('GENERATION_ENDED'); await tick();
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.controller.pending, false);
+});
+
 test('deck failure is latched across duplicate events, replacements and restored chat; a new draw may retry', async () => {
     const h = deckFixture(); await h.start(99, '', deckParameters);
     const rules = activeGroup(effectiveRandomSettings(h.ctx)).rules;

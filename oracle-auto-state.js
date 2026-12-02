@@ -149,21 +149,24 @@ export function effectiveRandomSettings(ctx, until) {
 export function composeAutoSettings(ctx, state, narrative, scene) {
     const settings = ctx.extensionSettings[SETTINGS_KEY];
     if (state.ownerKey !== autoOracleOwner(ctx)) return settings;
-    const id = state.appliedReplacementId ?? state.groupId;
-    let selected = settings;
-    if (!state.appendMode && state.useGroup && settings.groups.some(group => group.id === id)) {
-        selected = { ...settings, activeGroupId: id };
-        if (narrative.enabled && !state.appliedReplacementId && (!state.dedicatedScope || state.dedicatedScope === scene.scope))
-            selected.autoNarrativeGroupId = id;
+    if (!state.appendMode) {
+        const id = state.appliedReplacementId ?? state.groupId;
+        if (!settings.groups.some(group => group.id === id)) return settings;
+        if (narrative.enabled && !state.replaceTargetId) {
+            // Older random-tab selections could clear useGroup on an owned narrative deck.
+            const owned = state.useGroup || state.ownedGroupId === id;
+            return owned && !state.appliedReplacementId && (!state.dedicatedScope || state.dedicatedScope === scene.scope)
+                ? { ...settings, autoNarrativeGroupId: id } : settings;
+        }
+        return state.useGroup ? { ...settings, activeGroupId: id } : settings;
     }
-    if (!state.appendMode || !state.appendRules.length ||
-        !settings.groups.some(group => group.id === state.appendGroupId)) return selected;
+    if (!state.appendRules.length || !settings.groups.some(group => group.id === state.appendGroupId)) return settings;
     if (narrative.enabled && ((state.appendScope && state.appendScope !== scene.scope) ||
-        (state.appendSceneRevision && state.appendSceneRevision !== narrative.sceneRevision))) return selected;
+        (state.appendSceneRevision && state.appendSceneRevision !== narrative.sceneRevision))) return settings;
     // Compose a read-only group LIST with original rule references plus chat-local
     // auto rules. Callers can edit rule objects but must persist overlay edits
     // to chat metadata, not mutate this composite array.
-    return { ...selected, groups: selected.groups.map(group => group.id === state.appendGroupId
+    return { ...settings, groups: settings.groups.map(group => group.id === state.appendGroupId
         ? { ...group, rules: [...group.rules, ...state.appendRules] } : group) };
 }
 
@@ -175,12 +178,17 @@ export const isAutoAppendedRule = (ctx, id) => {
 
 export function selectRandomGroup(ctx, id, { keepAppendTarget = false } = {}) {
     const state = reconcileAutoOracleState(ctx);
+    const narrative = narrativeConfig(ctx);
+    if (narrative.enabled && !state.appendMode && !state.replaceTargetId) {
+        ctx.extensionSettings[SETTINGS_KEY].activeGroupId = id;
+        return;
+    }
     if (ctx.chatMetadata?.[AUTO_ORACLE_KEY]) {
         if (state.appendMode) {
             state.useGroup = false;
             // In narrative mode, layer bindings (not the random-tab selection)
             // determine where the chat-local overlay is injected.
-            if (!keepAppendTarget && !state.appendTargetId && !narrativeConfig(ctx).enabled) state.appendGroupId = id;
+            if (!keepAppendTarget && !state.appendTargetId && !narrative.enabled) state.appendGroupId = id;
         } else state.useGroup = id === (state.appliedReplacementId ?? state.groupId);
         saveAutoOracleState(ctx, state);
     }

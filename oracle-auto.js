@@ -37,8 +37,7 @@ function drawStatus(store, narrative, beat, target, auto) {
     return '';
 }
 
-export function inspectAutoDeck(ctx, auto = autoOracleState(ctx), narrative = narrativeConfig(ctx)) {
-    const scene = autoScene(ctx, narrative);
+function managedDeckRules(ctx, auto, narrative, scene) {
     const settings = composeAutoSettings(ctx, auto, narrative, scene);
     const active = !settings.enabled ? [] : narrative.enabled
         ? effectiveNarrativeGroups(settings, narrative, scene.beat)
@@ -52,7 +51,11 @@ export function inspectAutoDeck(ctx, auto = autoOracleState(ctx), narrative = na
         const appended = new Set(auto.appendRules.map(rule => rule.id));
         rules = rules.filter(rule => appended.has(rule.id));
     }
-    const managed = rules?.filter(rule => rule.enabled && rule.drawMode === 'deck') ?? [];
+    return rules.filter(rule => rule.enabled && rule.drawMode === 'deck');
+}
+
+export function inspectAutoDeck(ctx, auto = autoOracleState(ctx), narrative = narrativeConfig(ctx)) {
+    const managed = managedDeckRules(ctx, auto, narrative, autoScene(ctx, narrative));
     if (!managed.length) return { decks: [], depleted: false, signature: null };
     const history = collectDrawState(ctx.chat);
     const decks = [];
@@ -166,7 +169,7 @@ export function installAutoOracle(getContext, service, {
     }
 
     function observeDeckDepletion(ctx, id, auto) {
-        if (!auto.enabled || auto.triggerMode === 'floor') return;
+        if (!auto.enabled || auto.triggerMode === 'floor' || (task?.deckAnchor && !task.cancelled)) return;
         const { decks, depleted, signature } = inspectAutoDeck(ctx, auto);
         queuedDeck = null;
         if (!depleted || signature === auto.lastTriggeredDeckSignature) return;
@@ -183,16 +186,19 @@ export function installAutoOracle(getContext, service, {
         const message = ctx.chat[id];
         queuedDeck = { ctx, id, message, swipe: message.swipe_id ?? 0, signature };
     }
+    function visibleDeckAnchor(anchor, ctx, auto) {
+        return sameChat(anchor.ctx) && auto.enabled && auto.triggerMode !== 'floor' &&
+            ctx.chat[anchor.id] === anchor.message && (anchor.message.swipe_id ?? 0) === anchor.swipe;
+    }
     function currentDeck(anchor, ctx, auto, narrative) {
-        if (!sameChat(anchor.ctx) || !auto.enabled || auto.triggerMode === 'floor' || ctx.chat[anchor.id] !== anchor.message ||
-            (anchor.message.swipe_id ?? 0) !== anchor.swipe) return false;
+        if (!visibleDeckAnchor(anchor, ctx, auto)) return false;
         const status = inspectAutoDeck(ctx, auto, narrative);
         return status.depleted && status.signature === anchor.signature;
     }
-    function forgetDeck() {
+    function forgetDeck(cancelRunning = true) {
         if (queuedDeck && !queuedScene && !queuedManual) queued = false;
         queuedDeck = null;
-        if (task?.deckAnchor && !task.cancelled) {
+        if (cancelRunning && task?.deckAnchor && !task.cancelled) {
             task.cancelled = true;
             service.cancel();
         }
@@ -234,7 +240,7 @@ export function installAutoOracle(getContext, service, {
         if (manual && (manual.scope !== scene.scope || manual.transition !== scene.transition || manual.target !== target ||
             manual.append !== settings.appendMode || manual.replace !== settings.replaceTargetId ||
             manual.appendTargetId !== settings.appendTargetId)) { onChange(); return; }
-        const targetRules = !settings.appendMode && target ? JSON.stringify(target.rules) : null;
+        const targetRules = JSON.stringify(settings.appendMode ? settings.appendRules : target?.rules);
         const lastId = ctx.chat.length - 1, lastMessage = ctx.chat[lastId], swipe = lastMessage.swipe_id ?? 0;
         const job = { manual, deckAnchor, cancelled: false, sceneRevision: narrative.sceneRevision };
         task = job; onChange();
@@ -246,10 +252,29 @@ export function installAutoOracle(getContext, service, {
                 ...(settings.triggerOnSceneChange && narrative.enabled && narrative.scenePath && narrative.sceneValue != null
                     ? { sceneHint: '当前场景变量（' + narrative.scenePath.slice(0, 200) + '）：' +
                         (typeof narrative.sceneValue === 'string' ? narrative.sceneValue : JSON.stringify(narrative.sceneValue)).slice(0, 400) } : {}),
-            });
+            }).catch(error => ({ error: error?.message || String(error) }));
             if (job.cancelled || !sameChat(ctx) || ctx.chat[lastId] !== lastMessage || (lastMessage.swipe_id ?? 0) !== swipe || (sceneAnchor &&
-                (ctx.chat[sceneAnchor.id] !== sceneAnchor.message || sceneAnchor.text !== sceneAnchor.message.mes ||
+                (ctx.chat[sceneAnchor.id] !== sceneAnchor.message || (!deckAnchor && sceneAnchor.text !== sceneAnchor.message.mes) ||
                  (sceneAnchor.message.swipe_id ?? 0) !== sceneAnchor.swipe))) return;
+            const store = ctx.extensionSettings[SETTINGS_KEY];
+            observeScene();
+            const next = reconcileAutoOracleState(ctx);
+            const currentNarrative = narrativeConfig(ctx);
+            if (currentNarrative.enabled && currentNarrative.scenePath)
+                refreshNarrativeScene(ctx, currentNarrative, currentSceneData(ctx));
+            if (sceneAnchor && !deckAnchor && (!next.triggerOnSceneChange || currentNarrative.scenePath !== sceneAnchor.path)) return;
+            const latestScene = autoScene(ctx, currentNarrative);
+            // Later turns can consume more of this batch while the refill runs.
+            if (deckAnchor && (!visibleDeckAnchor(deckAnchor, ctx, next) ||
+                !managedDeckRules(ctx, next, currentNarrative, latestScene).length)) return;
+            if (job.cancelled || scene.scope !== latestScene.scope || scene.transition !== latestScene.transition ||
+                narrative.scenePath !== currentNarrative.scenePath ||
+                (!deckAnchor && (narrative.sceneGroupId !== currentNarrative.sceneGroupId ||
+                    narrative.longGroupId !== currentNarrative.longGroupId || narrative.sceneGroupRevision !== currentNarrative.sceneGroupRevision)) ||
+                settings.appendMode !== next.appendMode ||
+                (next.appendMode ? settings.appendTargetId !== next.appendTargetId : settings.replaceTargetId !== next.replaceTargetId)) return;
+            const latestTarget = generationTarget(ctx, currentNarrative, next, latestScene);
+            if (target !== latestTarget || JSON.stringify(next.appendMode ? next.appendRules : latestTarget?.rules) !== targetRules) return;
             if (draft.error) throw new Error(draft.error);
             const generated = validateGeneratedConfig(draft.value, 'random', draft.options).randomGroups[0];
             for (const rule of generated.rules) {
@@ -275,22 +300,6 @@ export function installAutoOracle(getContext, service, {
                     else for (let point = from; point <= to; point++) { rule.commands[point - 1] = command; rule.commandMetadata[point - 1] = metadata; }
                 });
             }
-            const store = ctx.extensionSettings[SETTINGS_KEY];
-            observeScene();
-            const next = reconcileAutoOracleState(ctx);
-            const currentNarrative = narrativeConfig(ctx);
-            if (currentNarrative.enabled && currentNarrative.scenePath)
-                refreshNarrativeScene(ctx, currentNarrative, currentSceneData(ctx));
-            if (deckAnchor && !currentDeck(deckAnchor, ctx, next, currentNarrative)) return;
-            if (sceneAnchor && (!next.triggerOnSceneChange || currentNarrative.scenePath !== sceneAnchor.path)) return;
-            const latestScene = autoScene(ctx, currentNarrative);
-            if (job.cancelled || scene.scope !== latestScene.scope || scene.transition !== latestScene.transition ||
-                narrative.scenePath !== currentNarrative.scenePath || narrative.sceneGroupId !== currentNarrative.sceneGroupId ||
-                narrative.longGroupId !== currentNarrative.longGroupId || narrative.sceneGroupRevision !== currentNarrative.sceneGroupRevision ||
-                settings.appendMode !== next.appendMode ||
-                (next.appendMode ? settings.appendTargetId !== next.appendTargetId : settings.replaceTargetId !== next.replaceTargetId)) return;
-            const latestTarget = generationTarget(ctx, currentNarrative, next, latestScene);
-            if (target !== latestTarget || (targetRules !== null && JSON.stringify(target.rules) !== targetRules)) return;
             const visible = drawStatus(store, currentNarrative, latestScene.beat, target, next);
             if (next.appendMode) {
                 // One managed tail per chat. Every regeneration replaces only
@@ -332,6 +341,7 @@ export function installAutoOracle(getContext, service, {
                 : `自动生成失败：${error.message} 原配置已保留，不自动重试。`;
             if (sameChat(ctx)) {
                 const next = state();
+                if (deckAnchor && !job.applied) next.lastTriggeredDeckSignature = inspectAutoDeck(ctx, next).signature;
                 next.lastResult = { kind: 'error', message, at: Date.now() }; save(next);
             }
             notify('error', message);
@@ -403,8 +413,11 @@ export function installAutoOracle(getContext, service, {
     }
     for (const name of ['MESSAGE_SWIPED','MESSAGE_EDITED','MESSAGE_DELETED']) {
         if (eventTypes[name]) eventSource.on(eventTypes[name], () => {
-            forgetSceneFloor(); forgetDeck();
-            if (name !== 'MESSAGE_EDITED' && (task || queuedManual)) cancel('对话分支已变化，本次生成已取消。');
+            forgetSceneFloor();
+            if (name !== 'MESSAGE_EDITED') {
+                forgetDeck();
+                if (task || queuedManual) cancel('对话分支已变化，本次生成已取消。');
+            }
             onChange();
         });
     }
@@ -464,7 +477,8 @@ export function installAutoOracle(getContext, service, {
             if (next.interval !== interval || next.triggerMode !== triggerMode) {
                 next.progress = 0; queued = false; queuedManual = false; clearWait();
             }
-            if (next.triggerMode !== triggerMode || next.deckThreshold !== parameters.deckThreshold || next.appendMode !== parameters.appendMode) forgetDeck();
+            if (next.triggerMode !== triggerMode || next.deckThreshold !== parameters.deckThreshold || next.appendMode !== parameters.appendMode)
+                forgetDeck(triggerMode === 'floor' || next.appendMode !== parameters.appendMode);
             if (next.triggerOnSceneChange !== triggerOnSceneChange) {
                 forgetSceneFloor();
                 const ctx = getContext(), scene = narrativeConfig(ctx);

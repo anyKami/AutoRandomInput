@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STORY_ARC_TEMPLATES, createArcFromTemplate, validateStoryArc, setArcBeat, foldArcState } from '../story-arc.js';
+import { ARC_ACTIONS_KEY, STORY_ARC_TEMPLATES, createArcFromTemplate, validateStoryArc, setArcBeat, foldArcState } from '../story-arc.js';
 import { foldNarrative, normalizeNarrativeConfig, prepareNarrativeTurn, NARRATIVE_KEY } from '../narrative.js';
 import { buildAdventureChronicle } from '../chronicle.js';
 import { weightedOrder } from '../pacing.js';
@@ -83,6 +83,86 @@ test('an activation on an existing chat starts at zero and later anchors require
     assert.doesNotMatch(buildAdventureChronicle(chat),/机关试炼/);
     chat[1].swipe_id = 0;
     assert.equal(foldArcState(chat,6,arc).beatIndex,1);
+});
+
+test('same-floor corrections replace both saved copies and apply only the final beat to tension', () => {
+    const arc = createArcFromTemplate('dungeon'), anchor = reply(), chat = [user(),user(),anchor];
+    Object.assign(arc.beats[0], {tensionMin:0, tensionMax:2});
+    Object.assign(arc.beats[2], {tensionMin:0, tensionMax:100});
+    setArcBeat(chat, 0, '激活', arc, true);
+    setArcBeat(chat, 1, '误按', arc);
+    setArcBeat(chat, 2, '定稿', arc);
+    for (const extra of [anchor.extra, anchor.swipe_info[0].extra]) {
+        const actions = extra[ARC_ACTIONS_KEY];
+        assert.equal(actions.length, 1);
+        assert.equal(actions[0].beatId, arc.beats[2].id);
+        assert.equal(actions[0].activation, true);
+    }
+    const arcConfig = {arcEnabled:true,arc};
+    const state = foldNarrative(chat, chat.length, {arcConfig});
+    assert.equal(state.arcState.turnsInBeat, 0);
+    assert.equal(state.pacing.tension, foldNarrative(chat).pacing.tension);
+    chat.push(user());
+    assert.equal(foldArcState(chat, chat.length, arc).turnsInBeat, 1);
+    assert.match(buildAdventureChronicle(chat), /定稿/);
+    assert.doesNotMatch(buildAdventureChronicle(chat), /激活|误按/);
+});
+
+test('old saved duplicates export one final visible beat per floor and retain activation on replay', () => {
+    const arc = createArcFromTemplate('dungeon'), chat = [user(),user(),reply()];
+    Object.assign(arc.beats[0], {tensionMin:0, tensionMax:2});
+    Object.assign(arc.beats[2], {tensionMin:0, tensionMax:100});
+    const actions = [
+        {swipe:0, beatIndex:0, beatTitle:'废弃弧线', arcId:'old', activation:true},
+        {swipe:0, beatIndex:0, beatTitle:'刚激活', arcId:arc.id, activation:true},
+        {swipe:0, beatIndex:1, beatTitle:'误按', arcId:arc.id},
+        {swipe:0, beatIndex:2, beatTitle:'现场结论', arcId:arc.id},
+        {swipe:1, beatIndex:3, beatTitle:'隐藏回复', arcId:arc.id},
+    ];
+    chat[2].swipe_info[0].extra[ARC_ACTIONS_KEY] = actions;
+    const state = foldNarrative(chat, chat.length, {arcConfig:{arcEnabled:true,arc}});
+    assert.equal(state.pacing.tension, foldNarrative(chat).pacing.tension);
+    assert.equal(state.arcState.events.length, 1);
+    assert.equal(state.arcState.events[0].activation, true);
+    chat.push(user());
+    setArcBeat(chat, 3, '另一楼层', arc);
+    for (const format of ['compact', 'full']) {
+        const output = buildAdventureChronicle(chat, {format});
+        assert.match(output, /现场结论/);
+        assert.match(output, /另一楼层/);
+        assert.doesNotMatch(output, /废弃弧线|刚激活|误按|隐藏回复/);
+        assert.equal(output.match(/剧作幕次/g).length, 2);
+    }
+    assert.equal(actions.length, 5);
+});
+
+test('returning to a previous prefix or swipe restores its final beat and activation', () => {
+    const arc = createArcFromTemplate('dungeon'), earlier = reply(), anchor = {mes:'末楼', swipe_id:0};
+    const chat = [user(), earlier, anchor];
+    const check = (title, activated) => {
+        const events = foldArcState(chat, chat.length, arc).events;
+        assert.deepEqual(events.map(e => [e.beatTitle, !!e.activation]), [[title, activated]]);
+        const output = buildAdventureChronicle(chat, {format:'compact'});
+        assert.equal(output.match(/剧作幕次/g).length, 1);
+        assert.ok(output.includes(title));
+    };
+    setArcBeat(chat, 0, '原分支', arc, true);
+    earlier.swipe_id = 1;
+    setArcBeat(chat, 1, '不同前缀', arc);
+    check('不同前缀', false);
+    earlier.swipe_id = 0;
+    anchor.swipe_id = 1;
+    setArcBeat(chat, 2, '不同回复', arc);
+    check('不同回复', false);
+    anchor.swipe_id = 0;
+    check('原分支', true);
+    setArcBeat(chat, 3, '原分支修正', arc);
+    check('原分支修正', true);
+    earlier.swipe_id = 1;
+    check('不同前缀', false);
+    earlier.swipe_id = 0;
+    anchor.swipe_id = 1;
+    check('不同回复', false);
 });
 
 test('the active beat constrains tension immediately, chooses its own scene group and sends its tone without MVU', () => {

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { mountMetadataEditor } from '../narrative-ui.js';
 import { SETTINGS_KEY, createGroup, normalizeSettings } from '../core.js';
 import { NARRATIVE_KEY, foldNarrative, normalizeNarrativeConfig, prepareNarrativeTurn } from '../narrative.js';
 import { mountNarrativePanel, visibleTurnReports } from '../narrative-panel.js';
+import { AUTO_ORACLE_KEY, autoOracleOwner, autoScene, effectiveRandomSettings, selectRandomGroup } from '../oracle-auto-state.js';
+import { inspectAutoDeck } from '../oracle-auto.js';
 import { importConfigBundle, parseConfigFile, serializeConfigFile } from '../config-transfer.js';
 
 test('editing an MVU comparison saves the current path and typed value without blur', t => {
@@ -191,9 +194,51 @@ function panelFixture(t) {
     const set = (name, value, event = 'change') => {
         const item = field(name); assert.ok(item, name); item.value = value; item.dispatchEvent(new Event(event)); return item;
     };
-    return { panel, api, chat, report, store, field, set, action, button, document, saved: () => saved, opened: () => opened,
+    return { ctx, panel, api, chat, report, store, field, set, action, button, document, saved: () => saved, opened: () => opened,
         cfg: () => ctx.chatMetadata[NARRATIVE_KEY], setConfig: values => { ctx.chatMetadata[NARRATIVE_KEY] = values; api.refresh(); }, changeSpeaker: () => { ctx.characterId++; api.refresh(); }, swap: () => { ctx = {...ctx,chatId:'chat-b',chatMetadata:{}}; api.refresh(); }};
 }
+
+test('selecting a random-tab group keeps the dedicated narrative deck and its home badge', t => {
+    const h = panelFixture(t);
+    h.setConfig({ enabled: true, sceneRevision: 'market' });
+    const deck = createGroup('自动专用组', { rules: [{ name: '神谕牌', drawMode: 'deck', diceSides: 1, commands: ['发现印记'] }] });
+    h.store.groups.push(deck);
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY] = {
+        enabled: true, useGroup: true, ownerKey: autoOracleOwner(h.ctx), groupId: deck.id, ownedGroupId: deck.id,
+        dedicatedScope: autoScene(h.ctx, h.cfg()).scope,
+    };
+    const sceneBadge = () => h.panel.all(node => node.textContent?.startsWith('场景：'))[0]?.textContent;
+    for (const id of ['B', 'A', deck.id, 'B']) {
+        selectRandomGroup(h.ctx, id);
+        const settings = effectiveRandomSettings(h.ctx);
+        assert.equal(settings.activeGroupId, id);
+        assert.equal(h.store.activeGroupId, id);
+        assert.equal(h.ctx.chatMetadata[AUTO_ORACLE_KEY].useGroup, true);
+        assert.equal(settings.autoNarrativeGroupId, deck.id);
+        assert.deepEqual(inspectAutoDeck(h.ctx).decks.map(rule => rule.id), [deck.rules[0].id]);
+        const turn = prepareNarrativeTurn(settings, normalizeNarrativeConfig(h.cfg()), foldNarrative(h.chat), () => 0);
+        assert.deepEqual(turn.rolls.map(roll => roll.groupId), [deck.id]);
+    }
+    h.api.refresh();
+    assert.equal(sceneBadge(), '场景：自动专用组有效');
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY].useGroup = false; // Saved by older random-tab selections.
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, deck.id);
+    h.setConfig({ ...h.cfg(), sceneGroupId: 'A', sceneGroupRevision: 'market' });
+    assert.equal(sceneBadge(), '场景：当前场景有效');
+    h.setConfig({ enabled: true, sceneRevision: 'new-market' });
+    assert.equal(effectiveRandomSettings(h.ctx).autoNarrativeGroupId, undefined);
+    assert.equal(sceneBadge(), '场景：未绑定');
+});
+
+test('README uses the chronicle export button label in both instructions', t => {
+    const h = panelFixture(t);
+    const label = '\u{1F4DC} 导出冒险大事记';
+    assert.ok(h.button(label));
+    const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+    const occurrences = readme.match(/「[^」\n]*?导出冒险大事记」/gu) ?? [];
+    assert.ok(occurrences.length >= 2);
+    assert.deepEqual([...new Set(occurrences)], [`「${label}」`]);
+});
 
 test('story settings load, edit and bind a beat; changing beats updates the progress card and journal', t => {
     const h = panelFixture(t);
