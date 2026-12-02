@@ -6,6 +6,8 @@ export const AUTO_ORACLE_KEY = 'auto_random_input_auto_oracle';
 export function normalizeAutoOracle(value = {}) {
     return {
         enabled: value?.enabled === true,
+        triggerOnSceneChange: value?.triggerOnSceneChange === true,
+        lastTriggeredSceneRevision: typeof value?.lastTriggeredSceneRevision === 'string' ? value.lastTriggeredSceneRevision : null,
         interval: Number.isSafeInteger(value?.interval) && value.interval > 0 ? value.interval : 1,
         commandCount: Number.isSafeInteger(value?.commandCount) && value.commandCount >= 1 && value.commandCount <= 100 ? value.commandCount : 10,
         diceSides: [1,2,3,4,5,6,7,8,9,10,20,100].includes(value?.diceSides) ? value.diceSides : 20,
@@ -19,6 +21,7 @@ export function normalizeAutoOracle(value = {}) {
         useGroup: value?.useGroup === true,
         // Chat-local overlay: never writes generated dice into the global group library.
         appendMode: value?.appendMode === true,
+        appendSceneRevision: typeof value?.appendSceneRevision === 'string' ? value.appendSceneRevision : null,
         appendGroupId: typeof value?.appendGroupId === 'string' ? value.appendGroupId : null,
         appendRules: Array.isArray(value?.appendRules) ? value.appendRules.filter(rule =>
             rule && typeof rule.id === 'string' && Array.isArray(rule.commands) && Array.isArray(rule.ranges)) : [],
@@ -117,6 +120,8 @@ export function effectiveRandomSettings(ctx) {
         ? { ...settings, activeGroupId: state.groupId } : settings;
     if (!state.appendMode || !state.appendRules.length ||
         !selected.groups.some(group => group.id === state.appendGroupId)) return selected;
+    const narrative = narrativeConfig(ctx);
+    if (narrative.enabled && state.appendSceneRevision && state.appendSceneRevision !== narrative.sceneRevision) return selected;
     // Compose a read-only group LIST with original rule references plus chat-local
     // auto rules. Callers can edit rule objects but must persist overlay edits
     // to chat metadata, not mutate this composite array.

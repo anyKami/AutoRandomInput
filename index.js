@@ -1,4 +1,5 @@
-import { DICE_SIDES, SETTINGS_KEY, THEMES, activeGroup, createGroup, createRule, createSampleGroup, displayMessage, normalizeSettings, uniqueGroupName, uniqueName, validateCommandRanges } from './core.js';
+import { DICE_SIDES, SETTINGS_KEY, THEMES, activeGroup, createGroup, createRule, createSampleGroup, deckStatus, displayMessage, normalizeSettings, uniqueGroupName, uniqueName, validateCommandRanges } from './core.js';
+import { collectDrawState, resetRuleDraws } from './draw-state.js';
 import { installSendHooks } from './send.js';
 import { installSkillService, mvuApi } from './mvu-skills.js';
 import { mountSkillUI } from './skill-ui.js';
@@ -55,14 +56,35 @@ function renderStatus() {
     $('#ari-mode-hint').textContent = store.stealthMode ? '模型会收到命令，聊天正文中隐藏。' : '命令会显示在聊天正文末尾。';
 }
 
+function renderDrawStatus() {
+    if (!dialog) return;
+    const rule = selectedRule();
+    const history = collectDrawState(context().chat ?? []).get(rule.id);
+    const deck = rule.drawMode === 'deck';
+    const status = $('#ari-deck-status');
+    status.hidden = !deck;
+    $('#ari-shuffle').hidden = !deck;
+    if (deck) {
+        const counts = deckStatus(rule, history);
+        status.textContent = !counts ? '请先修正规则范围' : `剩余 ${counts.remaining} / ${counts.total} 张${!counts.available ? ' · 牌库已全部耗尽' : !counts.remaining ? ' · 下次抽取自动洗牌' : ''}`;
+        $('#ari-shuffle').disabled = !counts?.available || counts.remaining === counts.available;
+    }
+    $('#ari-reset-once').hidden = !history?.once.size;
+    dialog.querySelectorAll('.ari-command-card, .ari-range-row').forEach(card => {
+        const key = rule.diceSides === 100 ? `range:${card.dataset.range}` : `slot:${card.dataset.index}`;
+        card.querySelector('.ari-once-badge').hidden = !history?.once.has(key);
+    });
+}
+
 function renderCounter() {
     const rule = selectedRule();
     if (rule.diceSides === 100) {
         renderRangeValidation();
-        return;
+    } else {
+        const count = rule.commands.slice(0, rule.diceSides).filter(text => text.trim()).length;
+        $('#ari-filled-count').textContent = `${rule.diceSides} 个编号 · ${count} 条已填写`;
     }
-    const count = rule.commands.slice(0, rule.diceSides).filter(text => text.trim()).length;
-    $('#ari-filled-count').textContent = `${rule.diceSides} 个编号 · ${count} 条已填写`;
+    renderDrawStatus();
 }
 
 function renderLastRoll() {
@@ -78,12 +100,15 @@ function renderLastRoll() {
         const item = document.createElement('div');
         item.className = 'ari-roll-item';
         item.innerHTML = '<strong class="ari-roll-number"></strong><div><span></span><small></small></div>';
-        item.querySelector('strong').textContent = roll.error ? '—' : String(roll.result).padStart(2, '0');
+        item.querySelector('strong').textContent = roll.result == null ? '—' : String(roll.result).padStart(2, '0');
         item.querySelector('span').textContent = `${roll.ruleName} · d${roll.sides}`;
         const reasons = { blank: '空白，已跳过', invalid_ranges: '范围配置错误', conditions: '条件不满足或 MVU 未就绪', needs_binding: '等待绑定剧情线', thread_inactive: '剧情线未活跃', blocked_topic: '主题已屏蔽', cooldown: '主题冷却中', budget: '预算不足', duplicate_topic: '本轮主题重复', duplicate_thread: '本轮剧情线重复', selected: '已注入', persistent: '常驻已注入' };
-        item.querySelector('small').textContent = roll.reason ? (reasons[roll.reason] ?? roll.reason) : roll.error ? `未投掷：${roll.error}`
+        reasons.once_used = '一次性事件已触发，已跳过';
+        reasons.deck_exhausted = '牌库已全部耗尽';
+        const outcome = roll.reason ? (reasons[roll.reason] ?? roll.reason) : roll.error ? `未投掷：${roll.error}`
             : roll.sides === 100 ? (roll.uncovered ? '未覆盖此骰点，已跳过' : `命中 ${roll.range}${roll.skipped ? ' · 空白，已跳过' : ''}`)
                 : roll.skipped ? '空白，已跳过' : `命中第 ${roll.result} 条`;
+        item.querySelector('small').textContent = outcome + (roll.deckReshuffled && record.narrative?.injected !== false ? ' · 已自动洗牌' : '');
         list.append(item);
     }
     if (record && !rolls.length) list.textContent = '本次没有启用的指令。';
@@ -107,7 +132,8 @@ function renderRangeValidation() {
     const status = $('#ari-range-status');
     status.dataset.invalid = String(!validation.valid);
     status.textContent = validation.valid
-        ? `未覆盖 ${100 - validation.coveredCount} 个骰点，投中不追加指令、不重投。`
+        ? rule.drawMode === 'deck' ? '按各范围覆盖点数加权抽取，空白指令和空档不入牌库。'
+            : `未覆盖 ${100 - validation.coveredCount} 个骰点，投中不追加指令、不重投。`
         : `${validation.errors[0].message}${validation.errors.length > 1 ? ` 共 ${validation.errors.length} 处错误。` : ''} 本套 d100 暂停投掷，修正后自动恢复。`;
     $('#ari-range-list').querySelectorAll('.ari-range-row').forEach(row => {
         const index = Number(row.dataset.index);
@@ -117,7 +143,7 @@ function renderRangeValidation() {
         row.dataset.range = entry?.range ?? '';
         row.querySelector('input').setAttribute('aria-invalid', String(!!error));
         row.querySelector('.ari-range-info').textContent = error ? '范围待修正' : entry
-            ? `${entry.end - entry.start + 1}%${entry.command.trim() ? '' : ' · 空白跳过'}` : '空白行不参与';
+            ? `${entry.end - entry.start + 1}${rule.drawMode === 'deck' ? ' 点权重' : '%'}${entry.command.trim() ? '' : ' · 空白跳过'}` : '空白行不参与';
         const message = row.querySelector('.ari-range-error');
         message.hidden = !error;
         message.textContent = error?.message ?? '';
@@ -140,7 +166,7 @@ function renderRanges() {
         const update = () => {
             entry.range = input.value;
             entry.command = command.value;
-            renderRangeValidation(); renderLastRoll(); save();
+            renderCounter(); renderLastRoll(); save();
         };
         input.addEventListener('input', update);
         command.addEventListener('input', update);
@@ -150,7 +176,7 @@ function renderRanges() {
             const next = list.querySelectorAll('input')[Math.min(index, rule.ranges.length - 1)];
             (next ?? $('#ari-add-range')).focus();
         });
-        mountMetadataEditor(row, () => entry.metadata, value => { entry.metadata = value; save(); },
+        mountMetadataEditor(row, () => entry.metadata, value => { entry.metadata = value; renderDrawStatus(); save(); },
             { getThreads: () => foldNarrative(context().chat).threads });
         list.append(row);
     });
@@ -200,10 +226,13 @@ function renderCommands() {
     $('#ari-auto-rule-note').hidden = !autoRule;
     $('#ari-disabled-hint').hidden = rule.enabled;
     $('#ari-sides').value = String(rule.diceSides);
+    const deck = rule.drawMode === 'deck';
+    $('#ari-draw-mode').value = deck ? 'deck' : 'dice';
+    $('#ari-blank-hint').textContent = deck ? '空白命令不入牌库' : '空白命令 · 投中跳过';
     $('#ari-dice-label').textContent = `D${rule.diceSides}`;
     $('#ari-range').textContent = rule.diceSides === 1 ? '1' : `1–${rule.diceSides}`;
-    $('#ari-probability').textContent = `${Number((100 / rule.diceSides).toFixed(2))}%`;
-    $('#ari-probability-label').textContent = rule.diceSides === 100 ? '每点概率' : '每条概率';
+    $('#ari-probability').textContent = deck ? (rule.diceSides === 100 ? '范围宽度' : '等权') : `${Number((100 / rule.diceSides).toFixed(2))}%`;
+    $('#ari-probability-label').textContent = deck ? '抽牌权重' : rule.diceSides === 100 ? '每点概率' : '每条概率';
     $('#ari-range-editor').hidden = rule.diceSides !== 100;
     const grid = $('#ari-command-grid');
     grid.hidden = rule.diceSides === 100;
@@ -228,7 +257,7 @@ function renderCommands() {
             save();
         });
         update();
-        mountMetadataEditor(card, () => rule.commandMetadata[index], value => { rule.commandMetadata[index] = value; save(); },
+        mountMetadataEditor(card, () => rule.commandMetadata[index], value => { rule.commandMetadata[index] = value; renderDrawStatus(); save(); },
             { persistentAllowed: rule.diceSides === 1, getThreads: () => foldNarrative(context().chat).threads });
         grid.append(card);
     });
@@ -374,6 +403,19 @@ function bindUI() {
     $('#ari-stealth').addEventListener('change', event => { settings().stealthMode = event.target.checked; save(); renderStatus(); });
     $('#ari-include-result').addEventListener('change', event => { settings().includeRollResult = event.target.checked; save(); });
     $('#ari-theme').addEventListener('change', event => { settings().theme = event.target.value; save(); renderStatus(); });
+    $('#ari-draw-mode').addEventListener('change', event => {
+        selectedRule().drawMode = event.target.value; save(); renderCommands();
+    });
+    for (const [selector, kind] of [['#ari-shuffle', 'deck'], ['#ari-reset-once', 'once']]) {
+        $(selector).addEventListener('click', async () => {
+            const ctx = context();
+            if (resetRuleDraws(ctx.chat, selectedRule().id, kind)) {
+                renderDrawStatus();
+                try { await ctx.saveChat(); }
+                catch { globalThis.toastr?.error('重置记录保存失败，请检查聊天保存状态。', '随机指令'); }
+            }
+        });
+    }
     $('#ari-sides').addEventListener('change', event => {
         const rule = selectedRule();
         rule.diceSides = Number(event.target.value);
@@ -430,8 +472,8 @@ async function init() {
     ctx.extensionSettings[SKILL_GROUPS_KEY] = normalizeSkillGroups(ctx.extensionSettings[SKILL_GROUPS_KEY]);
     ctx.extensionSettings[ORACLE_SETTINGS_KEY] = normalizeOracleSettings(ctx.extensionSettings[ORACLE_SETTINGS_KEY]);
     save();
-    skillService = installSkillService(context, () => skillUI?.refresh());
-    await installSendHooks(context, () => { renderLastRoll(); skillUI?.refresh(); narrativeUI?.refresh(); }, undefined, undefined, skillService);
+    skillService = installSkillService(context, () => { skillUI?.refresh(); narrativeUI?.refresh(); });
+    await installSendHooks(context, () => { renderLastRoll(); renderDrawStatus(); skillUI?.refresh(); narrativeUI?.refresh(); }, undefined, undefined, skillService);
     // On hosts with display hooks, hide before Markdown/HTML encoding; never modify the prompt here.
     if (ctx.messageFormatter?.addHook) {
         ctx.messageFormatter.addHook((text, meta) => meta.isUser
@@ -448,6 +490,7 @@ async function init() {
     bindUI();
     skillUI = mountSkillUI(dialog, context, skillService);
     narrativeUI = mountNarrativeUI(dialog, context, () => {}, {
+        legacyReport: skillService.legacyReport,
         mvuState: () => {
             const ctx = context(); let index = ctx.chat.length - 1;
             while (index >= 0 && ctx.chat[index]?.is_system) index--;

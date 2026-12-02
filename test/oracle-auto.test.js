@@ -1062,3 +1062,77 @@ test('a frozen copy does not steal the future append target when next interval g
     assert.equal(effectiveRandomSettings(h.ctx).groups.find(group => group.id === originalId).rules.at(-1).commands[0], '第三批自动结果');
     assert.equal(frozen.rules.at(-1).commands[0], '新的剧情变化', 'the snapshot must remain permanent and unchanged');
 });
+
+test('scene changes wake Oracle once after MVU settles, with fresh scene context and no same-floor calls', async t => {
+    const { NARRATIVE_KEY } = await import('../narrative.js');
+    let position;
+    globalThis.Mvu = {getMvuData: () => ({stat_data:{place:position}})};
+    t.after(() => { delete globalThis.Mvu; });
+    const h = fixture();
+    h.ctx.chatMetadata[NARRATIVE_KEY] = {enabled:true,scenePath:'stat_data.place'};
+    await h.start(100,'',{triggerOnSceneChange:true});
+    position = '城门';
+    await h.receive();
+    assert.equal(h.requests.length,1,'first reading is a baseline');
+    await h.receive();
+    position = '古墓';
+    await h.emit('mag_variable_update_ended');
+    await h.emit('mag_variable_update_ended_for_zod');
+    await tick();
+    assert.equal(h.requests.length,2);
+    assert.match(h.requests[1][0][1].content,/当前场景变量（stat_data.place）：古墓/);
+    const scene = h.ctx.chatMetadata[NARRATIVE_KEY];
+    assert.equal(scene.sceneGroupRevision,scene.sceneRevision);
+    assert.equal(h.controller.state().lastTriggeredSceneRevision,scene.sceneRevision);
+    assert.equal(h.controller.state().progress,0);
+    position = '弃用场景';
+    await h.receive('重抽','normal','swipe',true);
+    await h.emit('mag_variable_update_ended');
+    assert.equal(h.requests.length,2);
+    h.controller.update({interval:100,prompt:'',triggerOnSceneChange:false});
+    await h.receive();
+    assert.equal(h.requests.length,2);
+});
+
+test('switching chat cancels an in-flight request awakened by scene change', async t => {
+    const { NARRATIVE_KEY } = await import('../narrative.js');
+    let place = 'A';
+    globalThis.Mvu = {getMvuData: () => ({stat_data:{place}})};
+    t.after(() => { delete globalThis.Mvu; });
+    const h = fixture();
+    h.ctx.chatMetadata[NARRATIVE_KEY] = {enabled:true,scenePath:'stat_data.place'};
+    await h.start(99,'',{triggerOnSceneChange:true});
+    const waiting = deferred(); h.setRun(() => waiting.promise);
+    place = 'B'; await h.receive();
+    assert.equal(h.requests.length,2);
+    await h.switchChat('其他');
+    assert.equal(h.requests[1][1].signal.aborted,true);
+    waiting.resolve(JSON.stringify(autoBundle())); await tick();
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY],undefined);
+});
+
+test('late scene writes wait for visible data; append uses the long group and leaves the expired scene inactive', async t => {
+    const { NARRATIVE_KEY } = await import('../narrative.js');
+    let place = '一层';
+    globalThis.Mvu = {getMvuData: () => ({stat_data:{place}})};
+    t.after(() => { delete globalThis.Mvu; });
+    const h = fixture(), long = h.store.groups[0], sceneGroup = structuredClone(long);
+    sceneGroup.id = 'scene'; h.store.groups.push(sceneGroup);
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled:true, sceneRevision:'A',sceneGroupRevision:'A',sceneValue:place,
+        sceneGroupId:'scene',longGroupId:long.id,scenePath:'stat_data.place' };
+    await h.start(99,'',{triggerOnSceneChange:true, appendMode:true});
+    assert.equal(h.controller.state().appendGroupId,'scene');
+    await h.receive('换场回复');
+    await h.emit('mag_before_message_update',{message_content:'换场回复',variables:{stat_data:{place:'二层'}}});
+    assert.equal(h.requests.length,1,'uncommitted payload alone does not trigger a call');
+    place = '二层';
+    await new Promise(resolve => setTimeout(resolve,130));
+    assert.equal(h.requests.length,2);
+    const config = h.ctx.chatMetadata[NARRATIVE_KEY];
+    assert.notEqual(config.sceneRevision,config.sceneGroupRevision);
+    assert.equal(h.controller.state().appendGroupId,long.id);
+    assert.equal(h.controller.state().appendSceneRevision,config.sceneRevision);
+    assert.equal(effectiveRandomSettings(h.ctx).groups[0].rules.length,long.rules.length+3);
+    assert.equal(sceneGroup.rules.length,1);
+    h.controller.stop();
+});

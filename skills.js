@@ -1,10 +1,11 @@
-import { dcSkillPrompt } from './skill-prompt.js';
+import { dcSkillPrompt, passiveSkillPrompt } from './skill-prompt.js';
 import { legacySkillPrompt } from './skill-legacy.js';
 
 export const SKILL_SETTINGS_KEY = 'auto_random_input_skills';
 export const SKILL_VERSION = 2;
 export const SKILL_DICE = [10, 20, 100];
 export const SKILL_DIFFICULTIES = Object.freeze({ easy: -2, normal: 0, harder: 2, hard: 4, extreme: 6 });
+const PASSIVE_DC = Object.freeze({ easy: 10, normal: 15, hard: 18, very_hard: 22 });
 export const skillDcOffset = (diceSides, difficulty = 'normal') =>
     Math.round((SKILL_DIFFICULTIES[difficulty] ?? 0) * diceSides / 20);
 export const skillOutcome = result => result.critical === 'success' ? '大成功'
@@ -36,6 +37,17 @@ function selectionRevision(settings) {
         ? `legacy:${settings.freshSelectionSkillId}` : '';
 }
 
+export function normalizePassiveSettings(value = {}) {
+    const integer = (n, min, max, fallback) => Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+    return {
+        passiveEnabled: value.passiveEnabled === true,
+        passiveChance: integer(value.passiveChance, 5, 100, 35),
+        passiveCooldown: integer(value.passiveCooldown, 0, 10, 2),
+        passiveTopCount: integer(value.passiveTopCount, 1, 10, 5),
+        passiveDifficulty: typeof value.passiveDifficulty === 'string' && Object.hasOwn(PASSIVE_DC, value.passiveDifficulty) ? value.passiveDifficulty : 'normal',
+    };
+}
+
 export function normalizeSkillSettings(value = {}) {
     value = isObject(value) ? value : {};
     const legacy = value.version !== SKILL_VERSION && (Array.isArray(value.skills) || Object.hasOwn(value, 'pointLimit'));
@@ -49,6 +61,7 @@ export function normalizeSkillSettings(value = {}) {
         maxChecks: [1, 2, 3].includes(value?.maxChecks) ? value.maxChecks : 1,
         difficulty: Object.hasOwn(SKILL_DIFFICULTIES, value?.difficulty) ? value.difficulty : 'normal',
         criticalEnabled: value?.criticalEnabled !== false,
+        ...normalizePassiveSettings(value),
         skills: (Array.isArray(value?.skills) ? value.skills : []).filter(isObject).map(skill => ({
             id: typeof skill.id === 'string' && skill.id ? skill.id : newSkillId(),
             name: typeof skill.name === 'string' ? skill.name : '',
@@ -202,6 +215,46 @@ export function createSkillTurn(settings, selection, random = Math.random, id = 
         issues: selection.issues,
         diceSides: settings.diceSides,
     };
+}
+
+export function createPassiveSkillCheck(settings, chat, beforeId = chat.length, random = Math.random) {
+    const { passiveEnabled, passiveChance, passiveCooldown, passiveTopCount, passiveDifficulty } = normalizePassiveSettings(settings);
+    const { skills, diceSides } = settings;
+    if (!passiveEnabled || !SKILL_DICE.includes(diceSides) || !skills?.length) return null;
+    if (skills.some(skill => !Number.isSafeInteger(skill?.modifier) || skill.modifier < minSkillModifier(diceSides) || skill.modifier > diceSides)) return null;
+    const ranked = skills.filter(skill => typeof skill.name === 'string' && skill.name.trim()).sort((a, b) => b.modifier - a.modifier);
+    if (!ranked.length) return null;
+
+    let previous, elapsed = 0;
+    for (let i = Math.min(chat.length, beforeId) - 1; i >= 0; i--) {
+        const message = chat[i];
+        if (!message?.is_user || message.is_system) continue;
+        const check = message.extra?.auto_random_input?.passiveSkill;
+        previous ??= check;
+        if (check?.passed && check.injected) {
+            if (elapsed < passiveCooldown) return null;
+            break;
+        }
+        elapsed++;
+        if (previous && elapsed >= passiveCooldown) break;
+    }
+    if (random() >= passiveChance / 100) return null;
+
+    const cutoff = ranked[Math.min(passiveTopCount, ranked.length) - 1].modifier;
+    const top = ranked.filter(skill => skill.modifier >= cutoff);
+    const alternatives = previous ? top.filter(skill => (!previous.skillId || skill.id !== previous.skillId) && skill.name.trim() !== previous.name) : top;
+    const pool = alternatives.length ? alternatives : top;
+    const skill = pool.length === 1 ? pool[0] : pool[Math.floor(random() * pool.length)];
+    const originalDc = Math.round(PASSIVE_DC[passiveDifficulty] * diceSides / 20);
+    const dcOffset = skillDcOffset(diceSides, settings.difficulty);
+    const roll = rollSkill(diceSides, skill.modifier, originalDc + dcOffset, random, settings.criticalEnabled !== false);
+    return { skillId: skill.id, name: skill.name.trim(), originalDc, dcOffset, ...roll, critical: roll.critical ?? null, injected: roll.passed };
+}
+
+export function passiveSkillBlocks(check, stealth) {
+    if (!check?.passed || !check.injected) return { block: '', display: '' };
+    const display = stealth ? '' : `\n\n> **被动直觉暗骰** · ${check.name}（${skillOutcome(check)}）`;
+    return { display, block: `${display}\n\n<!--\n${passiveSkillPrompt(check).replaceAll('--', '-&#45;')}\n-->` };
 }
 
 export function skillPrompt(turn) {

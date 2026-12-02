@@ -133,6 +133,7 @@ export function createOracleService(getContext, skillService, host = globalThis,
                     const summary = summarizeThreads(threads);
                     context.blocks.push(`=== 已确认活跃剧情线摘要（仅供参考） ===\n${summary || '无'}\n=== 本聊天偏好（软要求） ===\n${narrative.preferences}\n主题偏好（prefer 表示偏好，reduce 表示减少）：${JSON.stringify(narrative.topicPreferences)}`);
                 }
+                if (automatic && automaticOptions.sceneHint) context.blocks.push(automaticOptions.sceneHint);
                 const messages = oracleMessages(target, options, requirements, context.blocks, { automatic, ...automaticOptions, narrative: narrative.enabled });
                 const raw = await api.run(messages, { signal: ctl.signal, maxTokens: options.maxTokens,
                     onDelta: full => {

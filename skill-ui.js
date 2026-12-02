@@ -5,6 +5,11 @@ import { SKILL_GROUPS_KEY, SKILL_TEMPLATES, addSkillTemplate, createSkillGroup, 
 
 export function mountSkillUI(dialog, getContext, service) {
     const $ = selector => dialog.querySelector(selector);
+    const passiveControls = [
+        ['#ari-passive-enabled', 'passiveEnabled'], ['#ari-passive-chance', 'passiveChance'],
+        ['#ari-passive-cooldown', 'passiveCooldown'], ['#ari-passive-top', 'passiveTopCount'],
+        ['#ari-passive-difficulty', 'passiveDifficulty'],
+    ];
     let metadata;
     let groupAction = '';
     const store = () => getContext().chatMetadata?.[SKILL_SETTINGS_KEY];
@@ -156,9 +161,9 @@ export function mountSkillUI(dialog, getContext, service) {
         $('#ari-skills-criticals').checked = config.criticalEnabled;
         const dcOffset = skillDcOffset(config.diceSides, config.difficulty);
         $('#ari-skills-difficulty-note').textContent = `当前 d${config.diceSides} 难度偏移：${signedModifier(dcOffset)} DC。AI 仍按普通难度给出原始 DC；仅影响下一次新投骰。`;
-        $('#ari-skills-enabled-label').textContent = config.enabled ? '技能检定已开启' : '技能检定已关闭';
+        $('#ari-skills-enabled-label').textContent = config.enabled ? '主动检定已开启' : '主动检定已关闭';
         $('#ari-skills-status').textContent = !canEdit() ? '请先打开一个聊天，再配置主角技能。'
-            : state.error || (!state.ready ? '等待 MVU 初始化当前聊天变量。' : '已连接 MVU · 技能表仅用于当前聊天');
+            : state.error || (!state.ready ? '主动检定等候 MVU 提供待判定。' : '已连接 MVU · 技能表仅用于当前聊天');
         $('#ari-skills-errors').textContent = skillErrors(config).join('\n');
         $('#ari-skills-errors').hidden = !skillErrors(config).length;
         $('#ari-skill-range').textContent = `加值范围 ${minSkillModifier(config.diceSides)}～+${config.diceSides}；骰点＋加值 ≥ 最终DC 为通过。${config.criticalEnabled ? '自然1／最大点强制覆盖普通成败。' : '不启用自然极值特例。'}`;
@@ -189,6 +194,9 @@ export function mountSkillUI(dialog, getContext, service) {
             };
         }), '尚无检定结果');
         $('#ari-skill-last-note').textContent = [...(latestTurn?.issues ?? []), ...recent.issues].join('\n');
+        const passive = chat.findLast(message => message?.is_user && !message.is_system && message.extra?.auto_random_input?.passiveSkill)?.extra.auto_random_input.passiveSkill;
+        renderList($('#ari-passive-result'), passive ? [{ title: `${passive.name} · ${skillOutcome(passive)}`, passed: passive.passed,
+            detail: `${skillFormula(passive)}\n${passive.injected ? '已发送直觉提示' : '未发送直觉提示'}` }] : [], '当前分支尚无被动暗骰');
         renderStatistics(config);
     }
     function renderRows() {
@@ -225,6 +233,11 @@ export function mountSkillUI(dialog, getContext, service) {
         $('#ari-skills-criticals').checked = config.criticalEnabled;
         $('#ari-skills-mode').value = config.mode;
         $('#ari-skills-max').value = String(config.maxChecks);
+        for (const [selector, key] of passiveControls) {
+            const input = $(selector);
+            if (input.type === 'checkbox') input.checked = config[key];
+            else input.value = config[key];
+        }
         $('#ari-skill-point-limit').value = config.pointLimit ?? '';
         renderRows(); refresh();
     }
@@ -261,6 +274,13 @@ export function mountSkillUI(dialog, getContext, service) {
     $('#ari-skills-max').addEventListener('change', event => { store().maxChecks = Number(event.target.value); save(); refresh(); });
     $('#ari-skills-difficulty').addEventListener('change', event => { store().difficulty = event.target.value; save(); refresh(); });
     $('#ari-skills-criticals').addEventListener('change', event => { store().criticalEnabled = event.target.checked; save(); refresh(); });
+    for (const [selector, key] of passiveControls) {
+        $(selector).addEventListener('change', ({ target }) => {
+            if (!isCurrent() || !target.reportValidity()) return;
+            store()[key] = target.type === 'checkbox' ? target.checked : target.type === 'number' ? target.valueAsNumber : target.value;
+            save(); refresh();
+        });
+    }
     $('#ari-skill-point-limit').addEventListener('input', event => {
         if (!isCurrent()) return;
         store().pointLimitMode = 'custom';

@@ -4,7 +4,8 @@ import { mountNarrativePanel } from './narrative-panel.js';
 const TOPIC_LABELS = { daily: '日常', relationship: '关系', clue: '线索', opportunity: '机会', obstacle: '阻碍', conflict: '冲突', callback: '旧事回访', atmosphere: '氛围', general: '未分类' };
 export function mountMetadataEditor(container, getMeta, setMeta, { persistentAllowed = false, getThreads = () => [] } = {}) {
     const details = document.createElement('details');
-    const summary = document.createElement('summary'); summary.textContent = '剧情增强设置'; details.append(summary);
+    const summary = document.createElement('summary'); summary.textContent = '指令设置'; details.append(summary);
+    const badge = document.createElement('span'); badge.className = 'ari-once-badge'; badge.textContent = '已触发'; badge.hidden = true; summary.append(badge);
     const meta = normalizeCommandMetadata(getMeta());
     const row = document.createElement('div'); row.className = 'ari-group-actions'; details.append(row);
     const select = (label, values, current, changed) => {
@@ -28,6 +29,11 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
         setMeta(structuredClone(meta));
     };
     select('效果', [['event','剧情推动'],['detail','氛围描写']], meta.effect, value => { meta.effect = value; save(); });
+    const onceLabel = document.createElement('label'), once = document.createElement('input');
+    onceLabel.className = 'ari-once-choice';
+    once.type = 'checkbox'; once.checked = meta.once;
+    once.addEventListener('change', () => { meta.once = once.checked; save(); });
+    onceLabel.append(once, ' 一次性事件（本聊天触发后不再重复）'); details.append(onceLabel);
     select('主题', NARRATIVE_TOPICS.map(topic => [topic, TOPIC_LABELS[topic]]), meta.topic, value => { meta.topic = value; save(); });
     const threads = getThreads();
     const pendingBinding = '__ari_pending_binding__';

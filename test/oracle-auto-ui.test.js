@@ -93,7 +93,7 @@ test('accepting the notice waits for the prompt and start button before making t
     h.fire('prompt', 'input');
     assert.deepEqual(h.calls, []);
     h.fire('form', 'submit');
-    assert.deepEqual(h.calls, [['start', { interval: 3, prompt: '围绕刚才的争执生成指令。', commandCount: 4, ruleCount: 2, diceSides: 6, mapping: 'even', appendMode: false }]]);
+    assert.deepEqual(h.calls, [['start', { interval: 3, prompt: '围绕刚才的争执生成指令。', commandCount: 4, ruleCount: 2, diceSides: 6, mapping: 'even', appendMode: false, triggerOnSceneChange: false }]]);
     assert.equal(h.node('enabled').checked, true);
     assert.equal(h.node('start-actions').hidden, true);
     h.fire('form', 'submit');
@@ -124,7 +124,7 @@ test('invalid interval cannot enable the feature; active edits do not start anot
     h.node('prompt').value = '之后的要求'; h.fire('prompt', 'input');
     h.node('interval').value = '4'; h.fire('interval', 'change');
     assert.equal(h.calls.filter(([name]) => name === 'start').length, 1);
-    assert.deepEqual(h.calls.at(-1), ['update', { interval: 4, prompt: '之后的要求', commandCount: 10, ruleCount: 3, diceSides: 20, mapping: 'first', appendMode: false }]);
+    assert.deepEqual(h.calls.at(-1), ['update', { interval: 4, prompt: '之后的要求', commandCount: 10, ruleCount: 3, diceSides: 20, mapping: 'first', appendMode: false, triggerOnSceneChange: false }]);
     h.dialog.dispatchEvent(new Event('close'));
     assert.equal(h.calls.filter(([name]) => name === 'stop').length, 0);
 });
@@ -142,7 +142,7 @@ test('active dice controls validate and forward changes without starting again',
     h.node('mapping').value = 'even'; h.fire('mapping', 'change');
     h.node('dice-sides').value = '100'; h.fire('dice-sides', 'change');
     assert.equal(h.calls.filter(([name]) => name === 'start').length, 1);
-    assert.deepEqual(h.calls.at(-1), ['update', { interval: 1, prompt: '', commandCount: 4, ruleCount: 2, diceSides: 100, mapping: 'even', appendMode: false }]);
+    assert.deepEqual(h.calls.at(-1), ['update', { interval: 1, prompt: '', commandCount: 4, ruleCount: 2, diceSides: 100, mapping: 'even', appendMode: false, triggerOnSceneChange: false }]);
 });
 
 test('turning off stops automatic generation and re-enabling asks again', () => {

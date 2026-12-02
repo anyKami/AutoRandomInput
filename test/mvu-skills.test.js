@@ -6,7 +6,7 @@ import { SETTINGS_KEY, normalizeSettings } from '../core.js';
 import { installSendHooks } from '../send.js';
 import { createSkillGroup, loadSkillGroup } from '../skill-groups.js';
 
-function fixture() {
+function fixture(host) {
     const listeners = new Map();
     const ctx = { chat: [], chatMetadata: { [SKILL_SETTINGS_KEY]: normalizeSkillSettings({ version: 2, pointLimit: 20, enabled: true, maxChecks: 3, skills: [
         { id: 'lock', name: '撬锁', modifier: 20 }, { id: 'eye', name: '侦查', modifier: 0 },
@@ -18,7 +18,7 @@ function fixture() {
         async emit(event, ...args) { for (const fn of [...(listeners.get(event) ?? [])]) await fn(...args); } },
     saveChat: async () => {}, updateMessageBlock() {} };
     const data = new Map();
-    const service = installSkillService(() => ctx, () => {}, { TavernHelper: { getVariables: ({ message_id }) => data.get(message_id) } });
+    const service = installSkillService(() => ctx, () => {}, host ?? { TavernHelper: { getVariables: ({ message_id }) => data.get(message_id) } });
     const input = { value: '查看门锁', dispatchEvent() {} };
     const commit = async () => { const id = ctx.chat.push({ is_user: true, mes: input.value, extra: {} }) - 1; input.value = ''; await ctx.eventSource.emit('sent', id); return ctx.chat[id]; };
     const reply = () => { ctx.chat.push({ mes: '门锁复杂，门外有脚步。', swipe_id: 0 }); return ctx.chat.at(-2).extra[SETTINGS_KEY].skills.request; };
@@ -220,6 +220,102 @@ test('changing swipe while a prepared send is cancelled removes only its own pen
     assert.equal(h.input.value, '行动<!-- unrelated -->');
     await h.ctx.eventSource.emit('before', 'normal');
     assert.equal(h.input.value.split('[随机指令工作台 · 技能检定协议 v2').length, 2);
+});
+
+test('passive-only send without MVU restores the same result across cancellation, regeneration, deletion and reload', async t => {
+    const h = fixture({});
+    Object.assign(h.ctx.chatMetadata[SKILL_SETTINGS_KEY], { enabled: false, passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+    h.ctx.extensionSettings[SETTINGS_KEY].stealthMode = true;
+    await h.install();
+    const roll = t.mock.method(Math, 'random', () => 0.9);
+    const emit = (event, ...args) => h.ctx.eventSource.emit(event, ...args);
+    const original = h.input.value;
+    await emit('before', 'normal');
+    const prepared = h.input.value;
+    assert.match(prepared, /凭借【撬锁】/);
+    assert.doesNotMatch(prepared, /请求ID|待判定|本轮处理/);
+    const calls = roll.mock.callCount();
+    assert.equal(calls, 2);
+    h.input.value = original;
+    await emit('before', 'normal');
+    assert.equal(h.input.value, prepared);
+    await emit('before', 'normal');
+    const saved = await h.commit();
+    const snapshot = structuredClone(saved.extra.auto_random_input.passiveSkill);
+    assert.equal(snapshot.injected, true);
+    assert.equal(saved.extra.auto_random_input.display, '');
+    assert.equal(saved.extra.auto_random_input.skills, undefined);
+    await emit('sent', 0);
+    for (const type of ['regenerate', 'swipe', 'continue']) await emit('before', type);
+    assert.equal(roll.mock.callCount(), calls);
+    h.input.value = '继续前行';
+    await emit('before', 'normal');
+    const second = await h.commit();
+    assert.equal(second.extra.auto_random_input.passiveSkill, null);
+    assert.equal(saved.mes, original);
+    assert.equal(roll.mock.callCount(), calls);
+    h.ctx.chat = JSON.parse(JSON.stringify(h.ctx.chat.slice(0, 1)));
+    await emit('chat');
+    h.ctx.chatMetadata[SKILL_SETTINGS_KEY].passiveEnabled = false;
+    h.ctx.extensionSettings[SETTINGS_KEY].stealthMode = false;
+    for (const type of ['swipe', 'continue', 'regenerate']) await emit('before', type);
+    assert.deepEqual(h.ctx.chat[0].extra.auto_random_input.passiveSkill, snapshot);
+    assert.equal(h.ctx.chat[0].mes, prepared);
+    assert.equal(roll.mock.callCount(), calls);
+});
+
+test('a rewritten passive prompt never starts cooldown; sending from script still runs passive with no scheduled check', async t => {
+    const h = fixture();
+    const config = h.ctx.chatMetadata[SKILL_SETTINGS_KEY];
+    Object.assign(config, { enabled: false, passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+    await h.install();
+    t.mock.method(Math, 'random', () => 0.99);
+    await h.ctx.eventSource.emit('before', 'normal');
+    h.input.value = '外部插件清理了附加内容';
+    const removed = await h.commit();
+    assert.equal(removed.extra.auto_random_input.passiveSkill.passed, true);
+    assert.equal(removed.extra.auto_random_input.passiveSkill.injected, false);
+    await h.ctx.eventSource.emit('before', 'regenerate');
+    assert.equal(removed.mes, '外部插件清理了附加内容');
+    config.enabled = true;
+    h.data.set(0, { stat_data: {} });
+    h.input.value = '脚本创建的用户消息';
+    const next = await h.commit();
+    assert.deepEqual(next.extra.auto_random_input.skills.results, []);
+    assert.equal(next.extra.auto_random_input.passiveSkill.injected, true);
+    assert.match(next.mes, /顿悟/);
+});
+
+test('disabling all features after a passive success cleans the old cue and restores exactly the delivered mixture on rollback', async t => {
+    for (const keepOnlyCue of [false, true]) {
+        const h = fixture({});
+        const cfg = h.ctx.chatMetadata[SKILL_SETTINGS_KEY];
+        Object.assign(cfg, { enabled: false, passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+        const random = h.ctx.extensionSettings[SETTINGS_KEY];
+        random.enabled = true;
+        const rule = random.groups[0].rules[0];
+        rule.diceSides = 1; rule.commands[0] = '留意门后的脚步';
+        await h.install();
+        const rng = t.mock.method(Math, 'random', () => 0.8);
+        await h.ctx.eventSource.emit('before', 'normal');
+        const userText = '查看门锁';
+        assert.match(h.input.value, /门后的脚步/);
+        if (keepOnlyCue) h.input.value = userText + h.input.value.slice(h.input.value.lastIndexOf('\n\n<!--'));
+        const delivered = h.input.value;
+        const previous = await h.commit();
+        assert.equal(previous.extra.auto_random_input.passiveSkill.injected, true);
+        cfg.passiveEnabled = false; random.enabled = false;
+        h.input.value = '已经离开';
+        const next = await h.commit();
+        assert.equal(next.extra.auto_random_input, undefined);
+        assert.equal(previous.mes, userText);
+        const calls = rng.mock.callCount();
+        h.ctx.chat.pop();
+        await h.ctx.eventSource.emit('before', 'regenerate');
+        assert.equal(previous.mes, delivered);
+        assert.equal(rng.mock.callCount(), calls);
+        rng.mock.restore();
+    }
 });
 
 test('skill-only sends, cancellation, duplicate events and regeneration never reroll persisted results', async t => {

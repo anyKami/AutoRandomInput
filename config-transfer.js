@@ -1,6 +1,6 @@
 import { createGroup, DICE_SIDES, MAX_COMMANDS, NARRATIVE_TOPICS, normalizeCommandMetadata, uniqueName, validateCommandRanges } from './core.js';
 import { createSkillGroup } from './skill-groups.js';
-import { isObject, recommendedPointLimit, skillErrors, SKILL_DICE, SKILL_VERSION } from './skills.js';
+import { isObject, normalizePassiveSettings, recommendedPointLimit, skillErrors, SKILL_DICE, SKILL_VERSION } from './skills.js';
 
 export const CONFIG_FORMAT = 'auto-random-input';
 export const CONFIG_FORMAT_VERSION = 2;
@@ -32,6 +32,7 @@ function metadataOf(value, path) {
     requireValue(value.threadId === undefined || typeof value.threadId === 'string', path, 'threadId 须为文字。');
     requireValue(value.needsBinding === undefined || typeof value.needsBinding === 'boolean', path, 'needsBinding 须为布尔值。');
     requireValue(value.persistent === undefined || typeof value.persistent === 'boolean', path, 'persistent 须为布尔值。');
+    requireValue(value.once === undefined || typeof value.once === 'boolean', path, 'once 须为布尔值。');
     return normalizeCommandMetadata(value);
 }
 
@@ -74,6 +75,7 @@ function randomGroup(group, index) {
         const ruleName = nameOf(rule.name, location);
         requireValue(DICE_SIDES.includes(rule.diceSides), location, 'diceSides 须为 1–10、20 或 100。');
         requireValue(rule.enabled === undefined || typeof rule.enabled === 'boolean', location, 'enabled 须为 true 或 false。');
+        requireValue(rule.drawMode === undefined || ['dice', 'deck'].includes(rule.drawMode), location, 'drawMode 须为 dice 或 deck。');
         const commands = arrayOf(rule.commands, `${location}的 commands`, true);
         requireValue(commands.length <= MAX_COMMANDS, location, `commands 最多 ${MAX_COMMANDS} 条。`);
         commands.forEach((command, i) => requireValue(typeof command === 'string', `${location}命令 ${i + 1}`, '须为文字，可留空。'));
@@ -90,7 +92,7 @@ function randomGroup(group, index) {
             const validation = validateCommandRanges(ranges);
             requireValue(validation.valid, location, validation.errors.map(error => error.message).join('\n'));
         }
-        return { name: ruleName, enabled: rule.enabled ?? true, diceSides: rule.diceSides,
+        return { name: ruleName, enabled: rule.enabled ?? true, drawMode: rule.drawMode ?? 'dice', diceSides: rule.diceSides,
             commands: Array.from({ length: MAX_COMMANDS }, (_, i) => commands[i] ?? ''), ranges,
             ...(commandMetadata.length ? { commandMetadata: commandMetadata.map((meta, i) => metadataOf(meta, `${location}命令 ${i + 1} metadata`) ?? null) } : {}) };
     }) };
@@ -109,6 +111,13 @@ function skillGroup(group, index) {
     const criticalEnabled = group.criticalEnabled === undefined ? true : group.criticalEnabled;
     requireValue(['easy', 'normal', 'harder', 'hard', 'extreme'].includes(difficulty), location, 'difficulty 不符合允许的难度。');
     requireValue(typeof criticalEnabled === 'boolean', location, 'criticalEnabled 须为布尔值。');
+    const passive = normalizePassiveSettings(group);
+    const passiveLimits = { passiveEnabled: '须为布尔值', passiveChance: '须为 5–100 的整数',
+        passiveCooldown: '须为 0–10 的整数', passiveTopCount: '须为 1–10 的整数',
+        passiveDifficulty: '须为 easy、normal、hard 或 very_hard' };
+    for (const [key, value] of Object.entries(passive)) {
+        requireValue(group[key] === undefined || group[key] === value, location, `${key} ${passiveLimits[key]}。`);
+    }
     requireValue(['challenge', 'every'].includes(mode), location, 'mode 须为 challenge 或 every。');
     requireValue([1, 2, 3].includes(maxChecks), location, 'maxChecks 须为 1、2 或 3。');
     requireValue(['auto', 'custom'].includes(pointLimitMode), location, 'pointLimitMode 须为 auto 或 custom。');
@@ -122,7 +131,7 @@ function skillGroup(group, index) {
         requireValue(Number.isSafeInteger(skill.modifier), position, 'modifier 须为整数加值。');
         return { name: skillName, modifier: skill.modifier };
     });
-    const config = { name, diceSides: group.diceSides, mode, maxChecks, difficulty, criticalEnabled, pointLimitMode, skills };
+    const config = { name, diceSides: group.diceSides, mode, maxChecks, difficulty, criticalEnabled, ...passive, pointLimitMode, skills };
     config.pointLimit = pointLimitMode === 'auto' ? recommendedPointLimit(config) : group.pointLimit;
     const errors = skillErrors(config);
     requireValue(!errors.length, location, errors.join('\n'));

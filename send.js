@@ -1,11 +1,14 @@
-import { SETTINGS_KEY, createRollRecord, processMessage, removeLegacyMarkers } from './core.js';
+import { SETTINGS_KEY, clearPreviousBlocks, createRollRecord, hasStatefulDraw, processMessage, removeLegacyMarkers } from './core.js';
+import { collectDrawState } from './draw-state.js';
 import { effectiveRandomSettings } from './oracle-auto-state.js';
 import { mvuApi } from './mvu-skills.js';
+import { passiveSkillBlocks } from './skills.js';
 import { NARRATIVE_KEY, foldNarrative, narrativeConfig, prepareNarrativeTurn, refreshNarrativeScene, saveNarrativeConfig } from './narrative.js';
 
 export async function installSendHooks(getContext, onChange, getInput = () => document.getElementById('send_textarea'),
     isRendered = id => !!document.querySelector(`#chat .mes[mesid="${id}"]`), skills = null) {
     let pending, groupWrapper = false;
+    const immutableDraft = record => record && (record.narrative || Object.hasOwn(record, 'passiveSkill') || hasStatefulDraw(record));
     const setNarrativePrompt = (current, record) => current.setExtensionPrompt?.(
         'auto_random_input_narrative', record?.narrative?.promptInjectionVersion === 1 && !record.narrative.promptSuppressed ? record.narrative.prompt : '', 1, 0, false, 0);
     let countedMessages = new WeakSet();
@@ -21,18 +24,21 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         input.dispatchEvent(new Event('input', { bubbles: true }));
     };
     const makeRecord = (current, beforeId) => {
-        const settings = effectiveRandomSettings(current);
+        let settings = effectiveRandomSettings(current);
         const config = narrativeConfig(current);
         let record;
         if (config.enabled) {
             let data;
             try { if (beforeId > 0) data = mvuApi()?.getMvuData({ type: 'message', message_id: beforeId - 1 }); } catch { /* MVU unavailable */ }
             const ready = !!data?.stat_data;
+            const revision = config.sceneRevision;
             refreshNarrativeScene(current, config, data);
-            const state = { ...foldNarrative(current.chat, beforeId), ready, stat: data?.stat_data };
+            if (revision !== config.sceneRevision) settings = effectiveRandomSettings(current);
+            const state = { ...foldNarrative(current.chat, beforeId, { legacyReport: skills?.legacyReport }), ready, stat: data?.stat_data };
             const applicable = settings.enabled ? config : { ...config, longGroupId: null, sceneGroupId: null };
             record = prepareNarrativeTurn(settings, applicable, state);
-        } else record = settings.enabled ? createRollRecord(settings) : { groupId: null, groupName: '技能检定', rolls: [], block: '', display: '' };
+        } else record = settings.enabled ? createRollRecord(settings, Math.random, collectDrawState(current.chat, beforeId))
+            : { groupId: null, groupName: '技能检定', rolls: [], block: '', display: '' };
         record = skills?.prepare(record, beforeId) ?? record;
         if (record.narrative) { record.narrative.fullBlock = record.block; record.narrative.fullDisplay = record.display; }
         return record;
@@ -63,9 +69,12 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
             const message = current.chat[id], record = message?.extra?.[SETTINGS_KEY];
             const ids = [];
             setNarrativePrompt(current, record);
-            if (record?.narrative?.injected && !record.block && record.narrative.fullBlock && !message.mes.includes(record.narrative.fullBlock)) {
-                record.block = record.narrative.fullBlock; record.display = record.narrative.fullDisplay;
-                message.mes += record.block; delete message.extra.token_count; ids.push(id);
+            const snapshot = record?.narrative?.injected ? record.narrative : record?.drawSnapshot;
+            if (snapshot?.fullBlock) {
+                if (!record.block && !message.mes.includes(snapshot.fullBlock)) {
+                    record.block = snapshot.fullBlock; record.display = snapshot.fullDisplay;
+                    message.mes += record.block; delete message.extra.token_count; ids.push(id);
+                }
             } else if (!record?.narrative) ids.push(...(skills?.restore?.() ?? []));
             if (ids.length) await refresh(getContext(), ids);
             return;
@@ -85,13 +94,19 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         if (!settings.enabled && !skills?.enabled() && !narrativeConfig(current).enabled) return;
         // A cancelled send or the group's inner generation may reuse this same draft.
         if (pending?.chat === current.chat && pending.messageId === current.chat.length &&
-            (pending.record.narrative || pending.skillRevision === skills?.revision?.()) &&
-            input.value.includes(pending.record.block || pending.text)) { setNarrativePrompt(current, pending.record); return; }
+            (immutableDraft(pending.record) || pending.skillRevision === skills?.revision?.())) {
+            if (input.value === pending.source && pending.record.block) {
+                input.value = pending.text;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            if (input.value.includes(pending.record.block || pending.text)) { setNarrativePrompt(current, pending.record); return; }
+        }
         discardDraft();
         if (!input.value.trim()) return;
         const record = makeRecord(current, current.chat.length);
         setNarrativePrompt(current, record);
-        pending = { chat: current.chat, messageId: current.chat.length, skillRevision: skills?.revision?.(), record, text: input.value + record.block };
+        pending = { chat: current.chat, messageId: current.chat.length, skillRevision: skills?.revision?.(), record,
+            source: input.value, text: input.value + record.block };
         input.value = pending.text;
         input.dispatchEvent(new Event('input', { bubbles: true }));
     };
@@ -103,14 +118,30 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         if (prepared) pending = null;
         const outcome = processMessage(current.chat, messageId, effectiveRandomSettings(current), Math.random, prepared,
             (skills?.enabled() || narrativeConfig(current).enabled) ? () => makeRecord(current, messageId) : null);
-        if (outcome?.record.narrative && prepared?.block && !outcome.record.block) {
+        const rewritten = outcome && prepared?.block && !outcome.record.block;
+        if (outcome?.record.narrative && rewritten) {
             // An input processor removed or rewrote the prepared block; do not
             // reintroduce its candidate instructions through the hidden prompt.
             outcome.record.narrative.promptSuppressed = true;
         }
         if (outcome?.record.narrative) setNarrativePrompt(current, outcome.record);
         if (outcome?.record.narrative) outcome.record.narrative.injected = !!outcome.record.block;
+        if (rewritten && outcome.record.passiveSkill?.passed) {
+            // A processor may remove the other commands but leave the hidden cue intact.
+            const check = outcome.record.passiveSkill;
+            const hidden = passiveSkillBlocks(check, true);
+            check.injected = message.mes.includes(hidden.block);
+            if (check.injected) {
+                const blocks = passiveSkillBlocks(check, check.stealth);
+                Object.assign(outcome.record, message.mes.includes(blocks.block) ? blocks : hidden);
+            }
+        }
         if (outcome) await refresh(current, outcome.changedIds, messageId);
+        else if (message?.is_user && !message.is_system && !message.extra?.[SETTINGS_KEY] && message.mes?.trim()) {
+            // Turning everything off still ends the previous turn's passive prompt.
+            const cleaned = clearPreviousBlocks(current.chat, messageId, true);
+            if (cleaned.length) await refresh(current, cleaned);
+        }
         if (message?.is_user && !message.is_system && !countedMessages.has(message)) {
             if (current.chatMetadata?.[NARRATIVE_KEY]) {
                 if (!outcome) await current.saveChat();
@@ -154,7 +185,7 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         if (ctx.eventTypes[event]) ctx.eventSource.on(ctx.eventTypes[event], safely(() => {
             // Narrative sends use the already prepared immutable branch snapshot.
             // The legacy skill-only workflow keeps its existing draft refresh behavior.
-            if (!pending?.record.narrative) discardDraft();
+            if (!immutableDraft(pending?.record)) discardDraft();
             onChange();
         }));
     }

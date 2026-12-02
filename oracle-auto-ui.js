@@ -8,10 +8,11 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
     const commandCount = $('#ari-auto-oracle-command-count'), ruleCount = $('#ari-auto-oracle-rule-count');
     const diceSides = $('#ari-auto-oracle-dice-sides'), mapping = $('#ari-auto-oracle-mapping');
     const appendMode = $('#ari-auto-oracle-append');
+    const scene = $('#ari-auto-oracle-scene');
     let metadata, settingUp = false;
     function fill() {
         const state = controller.state();
-        interval.value = state.interval; prompt.value = state.prompt; commandCount.value = state.commandCount; ruleCount.value = state.ruleCount; diceSides.value = state.diceSides; mapping.value = state.mapping; appendMode.checked = state.appendMode;
+        interval.value = state.interval; prompt.value = state.prompt; commandCount.value = state.commandCount; ruleCount.value = state.ruleCount; diceSides.value = state.diceSides; mapping.value = state.mapping; appendMode.checked = state.appendMode; scene.checked = state.triggerOnSceneChange;
     }
     function refresh() {
         const ctx = getContext(), state = controller.state();
@@ -51,7 +52,7 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
         }
         if (!commandCount.reportValidity() || Number(commandCount.value) > Number(diceSides.value)) throw new Error('指令条数须为 1 到骰子面数的整数。');
         if (!ruleCount.reportValidity()) throw new Error('骰子数量须为 1 到 10 的整数。');
-        return { interval: count, prompt: prompt.value, commandCount: Number(commandCount.value), ruleCount: Number(ruleCount.value), diceSides: Number(diceSides.value), mapping: mapping.value, appendMode: appendMode.checked };
+        return { interval: count, prompt: prompt.value, commandCount: Number(commandCount.value), ruleCount: Number(ruleCount.value), diceSides: Number(diceSides.value), mapping: mapping.value, appendMode: appendMode.checked, triggerOnSceneChange: scene.checked };
     };
     const showError = error => {
         $('#ari-auto-oracle-result').textContent = error.message;
@@ -81,6 +82,7 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
         if (settingUp || !controller.state().enabled) return;
         try { controller.update(read()); } catch (error) { showError(error); }
     };
+    scene.addEventListener('change', update);
     interval.addEventListener('change', update);
     prompt.addEventListener('input', update);
     commandCount.addEventListener('change', update);

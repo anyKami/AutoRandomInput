@@ -1,5 +1,5 @@
-import { SKILL_FIELD, SKILL_NAMESPACE, SKILL_PATH, SKILL_SETTINGS_KEY, createSkillTurn, isObject, normalizeSkillSettings,
-    readSkillSelection, requestBefore, skillBlocks, skillErrors, unwrap, validateSelection,
+import { SKILL_FIELD, SKILL_NAMESPACE, SKILL_PATH, SKILL_SETTINGS_KEY, createPassiveSkillCheck, createSkillTurn, isObject, normalizeSkillSettings,
+    passiveSkillBlocks, readSkillSelection, requestBefore, skillBlocks, skillErrors, unwrap, validateSelection,
     SKILL_VERSION, skillPacket } from './skills.js';
 import { NARRATIVE_KEY, REPORT_FIELD, REPORT_PATH, narrativeId, validateNarrativeReport } from './narrative.js';
 import { SKILL_REPORTS_KEY, collectSkillStatistics, reportsForSkillTurn } from './skill-stats.js';
@@ -82,9 +82,8 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
         const { reports, found } = reportsForSkillTurn(ctx.chat, index, legacyReport);
         return { turn, reports, issues: found ? [] : ['等待该次检定对应的 AI 回复回报采用情况。'] };
     };
-    const view = (beforeId = getContext().chat.length) => {
+    const view = (beforeId = getContext().chat.length, config = settings()) => {
         const ctx = getContext();
-        const config = settings();
         const errors = skillErrors(config);
         const api = mvuApi(host);
         let data;
@@ -98,11 +97,20 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
         return { config, ready, errors, selection, error: lastError };
     };
     const prepare = (record, beforeId, random = Math.random) => {
-        const state = view(beforeId);
-        if (!state.config.enabled) return record;
-        const turn = createSkillTurn(state.config, state.selection, random);
-        const blocks = skillBlocks(turn, getContext().extensionSettings.auto_random_input.stealthMode);
-        return { ...record, skills: turn, block: record.block + blocks.block, display: record.display + blocks.display };
+        const ctx = getContext(), config = settings();
+        const stealth = ctx.extensionSettings.auto_random_input.stealthMode;
+        if (config.enabled) {
+            const turn = createSkillTurn(config, view(beforeId, config).selection, random);
+            const blocks = skillBlocks(turn, stealth);
+            record = { ...record, skills: turn, block: record.block + blocks.block, display: record.display + blocks.display };
+        }
+        if (config.passiveEnabled) {
+            const check = createPassiveSkillCheck(config, ctx.chat, beforeId, random);
+            if (check) check.stealth = stealth;
+            const blocks = passiveSkillBlocks(check, stealth);
+            record = { ...record, passiveSkill: check, block: record.block + blocks.block, display: record.display + blocks.display };
+        }
+        return record;
     };
     const restore = () => {
         if (!settings().enabled) return [];
@@ -263,14 +271,17 @@ export function installSkillService(getContext, onChange = () => {}, host = glob
     events.on('mag_before_message_update', beforeWrite);
     const chatChanged = getContext().eventTypes?.CHAT_CHANGED;
     if (chatChanged) events.on(chatChanged, () => { frames = new WeakMap(); legacyReportCache = new WeakMap(); });
-    return { settings, view, prepare, restore, recent,
+    return { settings, view, prepare, restore, recent, legacyReport,
         statistics: () => collectSkillStatistics(getContext().chat, legacyReport),
         revision: () => {
             const { migrationSnapshot, ...config } = settings();
             return `${sheetRevision}:${JSON.stringify(config)}`;
         },
         resetSheet: () => { sheetRevision++; onChange(); },
-        enabled: () => settings().enabled,
+        enabled: () => {
+            const config = settings();
+            return config.enabled || config.passiveEnabled;
+        },
         reset: () => { lastError = ''; onChange(); },
     };
 }

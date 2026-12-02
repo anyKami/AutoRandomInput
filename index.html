@@ -65,8 +65,14 @@
       </div>
       <p id="ari-auto-rule-note" class="ari-skill-note" hidden>本套骰子属于当前聊天自动追加区。可编辑或暂停，但下次自动生成会覆盖自动追加区；手动创建的骰子不受影响。</p>
       <div class="ari-rule-options"><label for="ari-sides">骰子范围 <select id="ari-sides" aria-label="骰子面数"></select></label><div class="ari-dice-facts"><span>抽取范围 <b id="ari-range">1–10</b></span><span><span id="ari-probability-label">每条概率</span> <b id="ari-probability">10%</b></span></div></div>
+      <div class="ari-draw-controls">
+        <label for="ari-draw-mode">抽取模式 <select id="ari-draw-mode"><option value="dice">普通骰子（放回）</option><option value="deck">牌库模式（不放回）</option></select></label>
+        <span id="ari-deck-status" role="status" hidden></span>
+        <button id="ari-shuffle" type="button" hidden>立即洗牌</button>
+        <button id="ari-reset-once" type="button" hidden>重置本套一次性记录</button>
+      </div>
       <p id="ari-disabled-hint" hidden>此指令已暂停。启用后会参与每次发送时的独立投掷。</p>
-      <div class="ari-deck-meta"><span id="ari-filled-count"></span><span>空白命令 · 投中跳过</span></div>
+      <div class="ari-deck-meta"><span id="ari-filled-count"></span><span id="ari-blank-hint">空白命令 · 投中跳过</span></div>
       <div id="ari-command-grid"></div>
       <div id="ari-range-editor" hidden>
         <p class="ari-range-help">每行填写骰点范围和指令，包含起点与终点；可留空档，范围不能重叠。也可填写单个点数，如 50。</p>
@@ -111,7 +117,7 @@
           <div class="ari-form-actions"><button id="ari-skill-group-cancel" type="button">取消</button><button id="ari-skill-group-confirm" class="ari-primary" type="submit">确定</button></div>
         </form>
       </section>
-      <label class="ari-toggle"><input id="ari-skills-enabled" type="checkbox"><span class="ari-switch"></span><span id="ari-skills-enabled-label">技能检定已关闭</span></label>
+      <label class="ari-toggle"><input id="ari-skills-enabled" type="checkbox"><span class="ari-switch"></span><span id="ari-skills-enabled-label">主动检定已关闭</span></label>
       <p id="ari-skills-status" class="ari-skill-note" role="status"></p>
       <div class="ari-skill-options">
         <label for="ari-skills-dice">统一骰型<select id="ari-skills-dice"><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
@@ -122,6 +128,17 @@
       <p id="ari-skills-difficulty-note" class="ari-skill-note"></p>
       <label class="ari-toggle"><input id="ari-skills-criticals" type="checkbox" checked><span class="ari-switch"></span><span>自然极值强制成败（默认开启）</span></label>
       <p class="ari-skill-note">自然1强制大失败、自然最大点强制大成功。AI 按普通标准提供原始 DC；插件本地换算难度。实际行动是否采用仍由 AI 回报，不强迫玩家执行预定行动。</p>
+      <details class="ari-group-section">
+        <summary>被动暗骰（内心小剧场）</summary>
+        <p class="ari-skill-note">新用户轮有机会触发一次本地暗骰。通过时，主角可以察觉细节或闪过一句内心独白。可独立使用，无需 MVU。</p>
+        <label class="ari-toggle"><input id="ari-passive-enabled" type="checkbox"><span class="ari-switch"></span><span>启用被动暗骰</span></label>
+        <div class="ari-skill-options">
+          <label>触发概率（%）<input id="ari-passive-chance" type="number" min="5" max="100" step="1" required></label>
+          <label>成功后间隔的用户轮数<input id="ari-passive-cooldown" type="number" min="0" max="10" step="1" required></label>
+          <label>高加值候选数（含并列）<input id="ari-passive-top" type="number" min="1" max="10" step="1" required></label>
+          <label>基准难度<select id="ari-passive-difficulty"><option value="easy">容易</option><option value="normal">普通</option><option value="hard">困难</option><option value="very_hard">很难</option></select></label>
+        </div>
+      </details>
       <section class="ari-last-roll"><span class="ari-eyebrow">等待下一轮检定</span><div id="ari-skill-pending" class="ari-skill-result-list"></div><p id="ari-skill-pending-note" class="ari-skill-note"></p></section>
     </aside>
     <section class="ari-editor" aria-labelledby="ari-skills-title">
@@ -139,6 +156,7 @@
       <button id="ari-add-skill" type="button" class="ari-skill-add">＋ 添加技能</button>
       <p id="ari-skills-errors" class="ari-skill-errors" role="alert" hidden></p>
       <section class="ari-skill-history"><h3>最近一次检定</h3><p class="ari-skill-note">候选成败由本地计算；只有 AI 回报「采用检定」后，才是对应行动的检定结果。</p><div id="ari-skill-results" class="ari-skill-result-list" aria-live="polite"></div><p id="ari-skill-last-note" class="ari-skill-note"></p></section>
+      <section class="ari-skill-history"><h3>最近一次被动暗骰</h3><div id="ari-passive-result" class="ari-skill-result-list" aria-live="polite"></div></section>
       <section class="ari-skill-history" aria-labelledby="ari-skill-statistics-heading"><h3 id="ari-skill-statistics-heading">技能使用统计</h3><p class="ari-skill-note">按当前聊天可见分支重建；使用次数是实际投骰数，成功率仅计算明确采用的检定。未确认和未执行不计入成败。</p><div id="ari-skill-statistics" class="ari-skill-statistics" aria-live="polite"></div></section>
     </section>
   </div>
@@ -174,6 +192,8 @@
         <label class="ari-oracle-field"><span>骰子数量</span><input id="ari-auto-oracle-rule-count" type="number" min="1" max="10" step="1" required value="3"></label>
         <label class="ari-oracle-field"><span>骰子面数</span><select id="ari-auto-oracle-dice-sides"><option value="1">d1</option><option value="2">d2</option><option value="3">d3</option><option value="4">d4</option><option value="5">d5</option><option value="6">d6</option><option value="7">d7</option><option value="8">d8</option><option value="9">d9</option><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
         <label class="ari-oracle-field"><span>指令映射</span><select id="ari-auto-oracle-mapping"><option value="first">前 N 点有指令，后续留空</option><option value="even">均匀覆盖所有点数</option></select></label>
+        <label class="ari-toggle"><input id="ari-auto-oracle-scene" type="checkbox" aria-describedby="ari-auto-scene-help"><span class="ari-switch"></span><span>场景变量变化时立即自动生成新场景指令</span></label>
+        <p id="ari-auto-scene-help" class="ari-skill-note">需开启剧情增强并填写场景变量路径，从下次换场生效。追加模式下，旧场景组过期后会追加到平时使用的组。</p>
         <label class="ari-toggle"><input id="ari-auto-oracle-append" type="checkbox"><span class="ari-switch"></span><span>在现有指令后追加（不新建配置组）</span></label>
         <p id="ari-auto-oracle-append-note" class="ari-skill-note">勾选后在当前选中配置组末尾附加自动骰子；每次更新只替换自动部分，不累积、不覆盖原有手写指令。仅当前聊天生效。</p>
         <label class="ari-oracle-field"><span>自定义提示词（可留空）</span><textarea id="ari-auto-oracle-prompt" rows="4" maxlength="6000" placeholder="留空时根据近期剧情和世界书设定，为接下来几轮生成随机指令。"></textarea></label>

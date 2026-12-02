@@ -10,7 +10,7 @@ export function skillReportsForReply(message, messageId, turn, legacyReport = nu
     return legacyReport?.(message, messageId, turn) ?? null;
 }
 
-export function reportsForSkillTurn(chat, userIndex, legacyReport = null) {
+export function reportsForSkillTurn(chat, userIndex, legacyReport = null, reportFloors = null) {
     const turn = chat[userIndex]?.extra?.auto_random_input?.skills;
     if (!turn?.results?.length) return { reports: [], found: false };
     const checkIds = new Set(turn.results.map(result => result.id));
@@ -25,6 +25,7 @@ export function reportsForSkillTurn(chat, userIndex, legacyReport = null) {
         found = true;
         for (const report of provided) {
             if (!report || !checkIds.has(report.检定ID) || typeof report.处理 !== 'string') continue;
+            reportFloors?.set(report.检定ID, i);
             reports.set(report.检定ID, { 检定ID: report.检定ID, 处理: report.处理, 说明: typeof report.说明 === 'string' ? report.说明 : '' });
         }
     }

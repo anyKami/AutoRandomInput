@@ -332,3 +332,22 @@ test('pending refresh leaves the original click target attached through blur and
     assert.ok(h.button('剧情设置'));
     assert.equal(h.saved(),1);
 });
+
+test('chronicle renders with the master switch off, previews filters live, and forgets discarded swipes', t => {
+    const h = panelFixture(t);
+    h.action('📜 导出冒险大事记');
+    assert.match(h.field('Markdown 预览').value, /发现蓝签/);
+    assert.equal(h.field('Markdown 预览').readOnly, true);
+    h.set('版式','compact');
+    assert.match(h.field('Markdown 预览').value,/前情提要/);
+    h.field('Markdown 预览').focus();
+    h.chat[1].swipe_id = h.chat[2].swipe_id = 1;
+    h.api.refresh();
+    assert.doesNotMatch(h.field('Markdown 预览').value,/蓝签/);
+    assert.ok(h.button('下载 .md 文件') && h.button('复制 Markdown'));
+    h.action('返回剧情'); h.action('剧情设置');
+    const toggle = h.field('启用动态张力曲线（自动调节高潮与喘息节奏）');
+    toggle.checked = true; toggle.dispatchEvent(new Event('change'));
+    h.action('返回剧情');
+    assert.equal(h.field('当前剧情张力').value,47);
+});

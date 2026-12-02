@@ -1,4 +1,6 @@
-export const SETTINGS_KEY = 'auto_random_input';
+import { SETTINGS_KEY, collectDrawState } from './draw-state.js';
+
+export { SETTINGS_KEY };
 export const THEMES = { navy: '深海蓝', graphite: '石墨黑', forest: '森林绿', plum: '暮紫', paper: '暖白' };
 export const DICE_SIDES = [...Array.from({ length: 10 }, (_, index) => index + 1), 20, 100];
 export const MAX_COMMANDS = 20;
@@ -13,6 +15,7 @@ export function normalizeCommandMetadata(value) {
         effect: source.effect === 'detail' ? 'detail' : 'event',
         topic: NARRATIVE_TOPICS.includes(source.topic) ? source.topic : 'general',
         conditions: Array.isArray(source.conditions) ? structuredClone(source.conditions) : [],
+        once: source.once === true,
         ...(typeof source.threadId === 'string' && source.threadId ? { threadId: source.threadId } : {}),
         ...(source.needsBinding === true ? { needsBinding: true } : {}),
         ...(source.persistent === true ? { persistent: true } : {}),
@@ -63,6 +66,7 @@ export function createRule(name, source) {
         id: newId(),
         name,
         enabled: source?.enabled !== false,
+        drawMode: source?.drawMode === 'deck' ? 'deck' : 'dice',
         diceSides: source?.diceSides ?? 10,
         commands: Array.from({ length: MAX_COMMANDS }, (_, index) => source?.commands?.[index] ?? ''),
         commandMetadata: Array.from({ length: MAX_COMMANDS }, (_, index) => normalizeCommandMetadata(source?.commandMetadata?.[index])),
@@ -120,6 +124,7 @@ export function normalizeSettings(value = {}) {
                 id: typeof rule?.id === 'string' && rule !== group ? rule.id : newId(),
                 name: typeof rule?.name === 'string' && rule !== group && rule.name.trim() ? rule.name : `骰子指令 ${index + 1}`,
                 enabled: rule?.enabled !== false,
+                drawMode: rule?.drawMode === 'deck' ? 'deck' : 'dice',
                 diceSides: DICE_SIDES.includes(rule?.diceSides) ? rule.diceSides : 10,
                 commands: Array.from({ length: MAX_COMMANDS }, (_, slot) => typeof rule?.commands?.[slot] === 'string' ? rule.commands[slot] : ''),
                 commandMetadata: Array.from({ length: MAX_COMMANDS }, (_, slot) => normalizeCommandMetadata(rule?.commandMetadata?.[slot])),
@@ -179,25 +184,104 @@ export function displayMessage(text, record) {
     return replaceBlock(text, record, record?.display ?? '');
 }
 
-export function createRollRecord(settings, random = Math.random) {
+function ruleSlots(rule, ranges) {
+    if (ranges) return ranges.entries.map(entry => ({ ...entry, slotKey: `range:${entry.range}` }));
+    return Array.from({ length: rule.diceSides }, (_, index) => ({
+        start: index + 1, end: index + 1, command: rule.commands[index] ?? '',
+        metadata: rule.commandMetadata?.[index], slotKey: `slot:${index}`,
+    }));
+}
+
+function deckPools(slots, history) {
+    const full = slots.filter(slot => slot.command.trim() && !(slot.metadata?.once && history?.once.has(slot.slotKey)));
+    return { full, remaining: full.filter(slot => !history?.drawn.has(slot.slotKey)) };
+}
+
+export function deckStatus(rule, history) {
+    const ranges = rule.diceSides === 100 ? validateCommandRanges(rule.ranges) : null;
+    if (ranges && !ranges.valid) return null;
+    const slots = ruleSlots(rule, ranges);
+    const { full, remaining } = deckPools(slots, history);
+    return { total: slots.filter(slot => slot.command.trim()).length, available: full.length, remaining: remaining.length };
+}
+
+// Both normal and narrative rolls draw the same candidate. Narrative filtering
+// decides separately whether that candidate actually consumes the card.
+export function drawRule(rule, history, random = Math.random) {
+    const drawMode = rule.drawMode === 'deck' ? 'deck' : 'dice';
+    const roll = { ruleId: rule.id, ruleName: rule.name, sides: rule.diceSides, drawMode,
+        result: null, slotKey: null, skipped: true, deckReshuffled: false, onceTriggered: false };
+    const ranges = rule.diceSides === 100 ? validateCommandRanges(rule.ranges) : null;
+    if (ranges && !ranges.valid) {
+        roll.error = ranges.errors.map(error => error.message).join('；');
+        return { roll };
+    }
+    const slots = ruleSlots(rule, ranges);
+    let slot;
+    if (drawMode === 'deck') {
+        const { full, remaining } = deckPools(slots, history);
+        if (!full.length) { roll.reason = 'deck_exhausted'; return { roll }; }
+        roll.deckReshuffled = !remaining.length;
+        const pool = remaining.length ? remaining : full;
+        // One uniform point across the surviving ranges determines both the
+        // width-weighted card and a uniform result inside it.
+        const points = pool.reduce((total, card) => total + card.end - card.start + 1, 0);
+        let offset = Math.floor(random() * points);
+        for (const card of pool) {
+            const width = card.end - card.start + 1;
+            if (offset < width) { slot = card; roll.result = card.start + offset; break; }
+            offset -= width;
+        }
+    } else {
+        roll.result = rollDice(rule.diceSides, random);
+        slot = slots.find(card => card.start <= roll.result && roll.result <= card.end);
+    }
+    if (ranges) Object.assign(roll, { range: slot?.range ?? '', rangeIndex: slot?.index ?? null, uncovered: !slot });
+    roll.slotKey = slot?.slotKey ?? null;
+    const command = slot?.command ?? '';
+    if (command.trim() && slot.metadata?.once && history?.once.has(roll.slotKey)) roll.reason = 'once_used';
+    roll.skipped = !command.trim() || !!roll.reason;
+    return { roll, command, metadata: slot?.metadata };
+}
+
+export function createRollRecord(settings, random = Math.random, drawState) {
     const group = activeGroup(settings);
     const commands = [];
     const rolls = group.rules.filter(rule => rule.enabled).map(rule => {
-        const base = { ruleId: rule.id, ruleName: rule.name, sides: rule.diceSides };
-        const ranges = rule.diceSides === 100 ? validateCommandRanges(rule.ranges) : null;
-        if (ranges && !ranges.valid) {
-            return { ...base, result: null, skipped: true, error: ranges.errors.map(error => error.message).join('；') };
+        const { roll, command, metadata } = drawRule(rule, drawState?.get(rule.id), random);
+        if (!roll.skipped) {
+            commands.push(settings.includeRollResult ? `${command}\n（投掷结果：d${rule.diceSides} = ${roll.result}）` : command);
+            roll.onceTriggered = metadata?.once === true;
         }
-        const result = rollDice(rule.diceSides, random);
-        const match = ranges?.entries.find(row => result >= row.start && result <= row.end);
-        const command = ranges ? match?.command ?? '' : rule.commands[result - 1];
-        const skipped = !command.trim();
-        if (!skipped) commands.push(settings.includeRollResult ? `${command}\n（投掷结果：d${rule.diceSides} = ${result}）` : command);
-        return { ...base, result, skipped,
-            ...(ranges ? { range: match?.range ?? '', rangeIndex: match?.index ?? null, uncovered: !match } : {}) };
+        return roll;
     });
     return { groupId: group.id, groupName: group.name, rolls,
         ...makeBlock(commands.join('\n\n'), settings.stealthMode) };
+}
+
+export function hasStatefulDraw(record) {
+    return record?.rolls?.some(roll => roll.drawMode === 'deck' || roll.onceTriggered || roll.reason === 'once_used');
+}
+
+export function clearPreviousBlocks(chat, messageId, passiveOnly = false) {
+    const changedIds = [];
+    chat.forEach((old, index) => {
+        if (index === messageId || !old?.is_user || old.is_system) return;
+        const previous = old.extra?.[SETTINGS_KEY];
+        if (passiveOnly && !previous?.passiveSkill?.injected) return;
+        const cleaned = replaceBlock(old.mes, previous);
+        if (cleaned === old.mes) return;
+        old.mes = cleaned;
+        if ((!previous.narrative && (hasStatefulDraw(previous) || Object.hasOwn(previous, 'passiveSkill'))) ||
+            (previous.narrative?.promptSuppressed && previous.passiveSkill?.injected)) {
+            previous.drawSnapshot = { fullBlock: previous.block, fullDisplay: previous.display };
+        }
+        previous.block = '';
+        previous.display = '';
+        delete old.extra.token_count;
+        changedIds.push(index);
+    });
+    return changedIds;
 }
 
 export function processMessage(chat, messageId, settings, random = Math.random, preparedRecord = null, recordFactory = null) {
@@ -205,26 +289,15 @@ export function processMessage(chat, messageId, settings, random = Math.random, 
     if ((!settings.enabled && !preparedRecord && !recordFactory) || !message?.is_user || message.is_system ||
         typeof message.mes !== 'string' || !message.mes.trim() || message.extra?.[SETTINGS_KEY]) return null;
 
-    const record = preparedRecord ? { ...preparedRecord } : recordFactory ? recordFactory() : createRollRecord(settings, random);
+    const record = preparedRecord ? { ...preparedRecord } : recordFactory ? recordFactory()
+        : createRollRecord(settings, random, collectDrawState(chat, messageId));
     // Prepared commands have already passed through recall and the host's input processing.
     // If another processor rewrote them, retain the roll without appending or claiming new text.
     if (preparedRecord && record.block && !message.mes.includes(record.block)) {
         record.block = '';
         record.display = '';
     }
-    const changedIds = [];
-
-    chat.forEach((old, index) => {
-        if (index === messageId || !old?.is_user || old.is_system) return;
-        const previous = old.extra?.[SETTINGS_KEY];
-        const cleaned = replaceBlock(old.mes, previous);
-        if (cleaned === old.mes) return;
-        old.mes = cleaned;
-        previous.block = '';
-        previous.display = '';
-        delete old.extra.token_count;
-        changedIds.push(index);
-    });
+    const changedIds = clearPreviousBlocks(chat, messageId);
 
     message.extra ??= {};
     message.extra[SETTINGS_KEY] = record;

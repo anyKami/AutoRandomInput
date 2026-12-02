@@ -1,4 +1,4 @@
-import { defaultSkillModifier, newSkillId, normalizeSkillSettings, skillErrors, SKILL_VERSION } from './skills.js';
+import { defaultSkillModifier, newSkillId, normalizePassiveSettings, normalizeSkillSettings, skillErrors, SKILL_VERSION } from './skills.js';
 
 export const SKILL_GROUPS_KEY = 'auto_random_input_skill_groups';
 // D&D 5e Basic Rules, chapter 7, Skills. This is the skill roster, not a DC rules engine.
@@ -60,6 +60,7 @@ function snapshot(source) {
     const config = normalizeSkillSettings(source);
     return { version: SKILL_VERSION, diceSides: config.diceSides, mode: config.mode, maxChecks: config.maxChecks,
         difficulty: config.difficulty, criticalEnabled: config.criticalEnabled,
+        ...normalizePassiveSettings(config),
         pointLimitMode: config.pointLimitMode, pointLimit: config.pointLimit,
         skills: config.skills.map(skill => ({ ...skill })),
         ...(config.migrationSnapshot ? { migrationSnapshot: config.migrationSnapshot } : {}) };
@@ -128,6 +129,7 @@ export function skillGroupMatches(current, group) {
         const config = normalizeSkillSettings(value);
         return { diceSides: config.diceSides, mode: config.mode, maxChecks: config.maxChecks,
             difficulty: config.difficulty, criticalEnabled: config.criticalEnabled,
+            ...normalizePassiveSettings(config),
             pointLimitMode: config.pointLimitMode, pointLimit: config.pointLimit,
             skills: config.skills.map(({ name, modifier }) => ({ name, modifier })) };
     };

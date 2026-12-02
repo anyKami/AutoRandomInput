@@ -1,4 +1,7 @@
-import { SETTINGS_KEY, makeBlock, normalizeCommandMetadata, rollDice, validateCommandRanges } from './core.js';
+import { SETTINGS_KEY, drawRule, makeBlock, normalizeCommandMetadata } from './core.js';
+import { collectDrawState } from './draw-state.js';
+
+import { initialPacing, nextPacing, weightedOrder } from './pacing.js';
 
 export const NARRATIVE_KEY = 'auto_random_input_narrative';
 export const REPORT_FIELD = '剧情回报';
@@ -19,7 +22,7 @@ export function summarizeThreads(threads) {
 }
 export function normalizeNarrativeConfig(value = {}) {
     if (!object(value)) value = {};
-    return { enabled: value.enabled === true, threadsEnabled: value.threadsEnabled === true,
+    return { pacingEnabled: value.pacingEnabled === true, enabled: value.enabled === true, threadsEnabled: value.threadsEnabled === true,
         longGroupId: typeof value.longGroupId === 'string' ? value.longGroupId : null,
         sceneGroupId: typeof value.sceneGroupId === 'string' ? value.sceneGroupId : null,
         sceneRevision: typeof value.sceneRevision === 'string' ? value.sceneRevision : 'initial',
@@ -89,14 +92,12 @@ export function prepareNarrativeTurn(settings, config, state, random = Math.rand
         const group = settings.groups.find(item => item.id === id);
         if (!group || (groupIndex === 1 && config.sceneGroupRevision !== config.sceneRevision)) continue;
         for (const rule of group.rules.filter(item => item.enabled)) {
-            const ranges = rule.diceSides === 100 ? validateCommandRanges(rule.ranges) : null;
-            if (ranges && !ranges.valid) { rolls.push({ groupId: id, ruleId: rule.id, reason: 'invalid_ranges', result: null }); continue; }
-            const result = rollDice(rule.diceSides, random), match = ranges?.entries.find(row => result >= row.start && result <= row.end);
-            const command = ranges ? match?.command ?? '' : rule.commands[result - 1] ?? '';
-            const meta = normalizeCommandMetadata(ranges ? match?.metadata : rule.commandMetadata?.[result - 1]);
-            const candidate = { candidateId: narrativeId(), groupId: id, ruleId: rule.id, ruleName: rule.name, result,
-                sides: rule.diceSides, command, metadata: meta, reason: '' };
+            const { roll, command = '', metadata } = drawRule(rule, state.drawState?.get(rule.id), random);
+            const meta = normalizeCommandMetadata(metadata);
+            const candidate = { ...roll, candidateId: narrativeId(), groupId: id, command, metadata: meta,
+                reason: roll.error ? 'invalid_ranges' : roll.reason ?? '' };
             rolls.push(candidate);
+            if (candidate.reason) continue;
             if (!command.trim()) candidate.reason = 'blank';
             else if (meta.needsBinding) candidate.reason = 'needs_binding';
             else if (meta.threadId && !state.threads.some(thread => thread.id === meta.threadId && thread.status === 'active')) candidate.reason = 'thread_inactive';
@@ -107,7 +108,9 @@ export function prepareNarrativeTurn(settings, config, state, random = Math.rand
             else eligible.push(candidate);
         }
     }
-    for (let i = eligible.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [eligible[i], eligible[j]] = [eligible[j], eligible[i]]; }
+    const pacing = state.pacing ?? initialPacing();
+    if (config.pacingEnabled) eligible.splice(0, eligible.length, ...weightedOrder(eligible, pacing.phase, random));
+    else for (let i = eligible.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [eligible[i], eligible[j]] = [eligible[j], eligible[i]]; }
     const counts = { event: 0, detail: 0 }, topics = new Set(), threadIds = new Set(), selected = [];
     for (const candidate of eligible) {
         const { effect, topic, threadId } = candidate.metadata;
@@ -119,6 +122,10 @@ export function prepareNarrativeTurn(settings, config, state, random = Math.rand
     }
     persistent.forEach(item => { item.reason = 'persistent'; });
     const chosen = [...persistent, ...selected];
+    for (const item of chosen) item.onceTriggered = item.metadata.once;
+    for (const item of rolls) {
+        if (item.reason !== 'selected' && item.reason !== 'persistent') item.deckReshuffled = false;
+    }
     const instructions = chosen.map(item => item.command).join('\n\n');
     const candidateMapping = chosen.map(item => `[候选 ${item.candidateId} | ${item.metadata.effect} | 关联线 ${item.metadata.threadId ?? '无'}] ${item.command}`).join('\n\n');
     const threadSummary = summarizeThreads(state.threads);
@@ -130,7 +137,7 @@ export function prepareNarrativeTurn(settings, config, state, random = Math.rand
     return { groupId: config.longGroupId, groupName: '剧情增强', rolls, ...blocks,
         narrative: { version: 1, turnId, newThreadId, configVersion: config.configVersion, baseRevision: state.revision,
             sceneRevision: config.sceneRevision, candidates: chosen.map(item => item.candidateId), prompt: request.trim(), promptInjectionVersion: 1,
-            quiet: config.quietNext, snapshot: structuredClone(config) } };
+            ...(config.pacingEnabled ? { pacing: { ...pacing } } : {}), quiet: config.quietNext, snapshot: structuredClone(config) } };
 }
 
 function revisionOf(events) {
@@ -276,12 +283,15 @@ export function validateNarrativeReport(report, turn, body) {
 
 // Rebuild from the current visible branch; reports are scoped to the reply's
 // swipe and the originating user's immutable base revision.
-export function foldNarrative(chat, until = chat.length) {
+export function foldNarrative(chat, until = chat.length, { onThreadEvent, legacyReport } = {}) {
     const threads = [], cooldowns = {}, events = [];
     let currentTurn = null, validBase = false, created = false;
-    for (const message of chat.slice(0, until)) {
+    let pacing = initialPacing();
+    const visible = chat.slice(0, until);
+    for (const [index, message] of visible.entries()) {
         if (!message || message.is_system) continue;
         if (message.is_user) {
+            pacing = nextPacing(pacing, visible, index, legacyReport);
             for (const key of Object.keys(cooldowns)) cooldowns[key] = Math.max(0, cooldowns[key] - 1);
             const record = message.extra?.[SETTINGS_KEY], turn = record?.narrative;
             if (!turn) { currentTurn = null; continue; }
@@ -306,9 +316,11 @@ export function foldNarrative(chat, until = chat.length) {
                     if (update.action === 'pause') thread.status = 'paused';
                     if (update.action === 'complete') thread.status = 'completed';
                     events.push(['update', data.uid, swipe, update]);
+                    onThreadEvent?.(index, thread.id, update.action, update.fact);
                 }
                 if (checked.newThread && !created && threads.filter(item => item.status === 'active').length < 3) {
                     threads.push({ id: currentTurn.newThreadId, ...checked.newThread, status: 'active', facts: [] });
+                    onThreadEvent?.(index, currentTurn.newThreadId, 'create', checked.newThread.cause);
                     created = true; events.push(['create', data.uid, swipe, currentTurn.newThreadId, checked.newThread]);
                 }
             }
@@ -324,14 +336,15 @@ export function foldNarrative(chat, until = chat.length) {
             else if (action.type === 'complete' && thread.status !== 'completed') thread.status = 'completed';
             else if (action.type === 'correct' && nonempty(action.fact)) {
                 if (action.target === 'cause') { thread.cause = action.fact; thread.evidence = ''; thread.causeUserCorrected = true; }
-                else if (action.target === 'question') thread.question = action.fact;
+                else if (action.target === 'question') { thread.question = action.fact; thread.questionUserCorrected = true; }
                 else if (Number.isInteger(action.factIndex) && action.factIndex >= 0 && action.factIndex < thread.facts.length)
                     thread.facts[action.factIndex] = { fact: action.fact, user: true };
                 else thread.facts.push({ fact: action.fact, user: true });
             }
             else continue;
             events.push(['user', data.uid, swipe, action]);
+            onThreadEvent?.(index, thread.id, action.type, action.fact, true);
         }
     }
-    return { threads, cooldowns, revision: revisionOf(events) };
+    return { threads, cooldowns, pacing, drawState: collectDrawState(chat, until), revision: revisionOf(events) };
 }

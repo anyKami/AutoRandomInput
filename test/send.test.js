@@ -51,6 +51,31 @@ function host() {
     };
 }
 
+test('deck retries and same-floor generations reuse the prepared card; direct sends use visible history', async t => {
+    const h = host();
+    const group = activeGroup(h.settings);
+    group.rules = [createRule('牌库', { drawMode: 'deck', diceSides: 2, commands: ['蓝签', '抵达码头'], commandMetadata: [{ once: true }] })];
+    const random = t.mock.method(Math, 'random', () => 0);
+    await h.install();
+    await h.before();
+    const original = h.input.value;
+    h.input.value = '用户输入';
+    await h.before();
+    assert.equal(h.input.value, original);
+    const first = await h.commit();
+    const rolls = structuredClone(first.extra[SETTINGS_KEY].rolls);
+    await h.ctx.eventSource.emit('sent', 0);
+    assert.equal(random.mock.callCount(), 1);
+    const second = await h.commit('宿主直接发送');
+    assert.equal(second.extra[SETTINGS_KEY].rolls[0].slotKey, 'slot:1');
+    assert.equal(first.mes, '用户输入');
+    h.ctx.chat.pop();
+    for (const type of ['regenerate', 'swipe', 'continue']) await h.before(type);
+    assert.equal(first.mes, original);
+    assert.deepEqual(first.extra[SETTINGS_KEY].rolls, rolls);
+    assert.equal(random.mock.callCount(), 2);
+});
+
 test('a chat automatic group reaches the prepared input and saved roll without changing the shared selection', async () => {
     const h = host(), manualId = h.settings.activeGroupId;
     const group = { id: 'chat-auto-group', name: '聊天自动配置', rules: [createRule('当前阶段', { diceSides: 1, commands: ['自动剧情指令'] })] };
