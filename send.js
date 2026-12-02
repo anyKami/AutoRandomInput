@@ -39,9 +39,9 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
             record = prepareNarrativeTurn(settings, applicable, state);
         } else record = settings.enabled ? createRollRecord(settings, Math.random, collectDrawState(current.chat, beforeId))
             : { groupId: null, groupName: '技能检定', rolls: [], block: '', display: '' };
-        record = skills?.prepare(record, beforeId) ?? record;
+        // Keep the candidate fragment separate until the host commits the combined draft.
         if (record.narrative) { record.narrative.fullBlock = record.block; record.narrative.fullDisplay = record.display; }
-        return record;
+        return skills?.prepare(record, beforeId) ?? record;
     };
     const safely = handler => async (...args) => {
         try { await handler(...args); }
@@ -119,22 +119,34 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         const outcome = processMessage(current.chat, messageId, effectiveRandomSettings(current), Math.random, prepared,
             (skills?.enabled() || narrativeConfig(current).enabled) ? () => makeRecord(current, messageId) : null);
         const rewritten = outcome && prepared?.block && !outcome.record.block;
-        if (outcome?.record.narrative && rewritten) {
-            // An input processor removed or rewrote the prepared block; do not
-            // reintroduce its candidate instructions through the hidden prompt.
-            outcome.record.narrative.promptSuppressed = true;
+        const record = outcome?.record, narrative = record?.narrative;
+        if (narrative) {
+            narrative.injected = !!narrative.fullBlock && message.mes.includes(narrative.fullBlock);
+            if (narrative.fullBlock && !narrative.injected) narrative.promptSuppressed = true;
+            if (rewritten && narrative.injected) {
+                record.block = narrative.fullBlock;
+                record.display = narrative.fullDisplay;
+            }
+            setNarrativePrompt(current, record);
         }
-        if (outcome?.record.narrative) setNarrativePrompt(current, outcome.record);
-        if (outcome?.record.narrative) outcome.record.narrative.injected = !!outcome.record.block;
-        if (rewritten && outcome.record.passiveSkill?.passed) {
+        if (rewritten && record.passiveSkill?.passed) {
             // A processor may remove the other commands but leave the hidden cue intact.
-            const check = outcome.record.passiveSkill;
+            const check = record.passiveSkill;
             const hidden = passiveSkillBlocks(check, true);
             check.injected = message.mes.includes(hidden.block);
             if (check.injected) {
                 const blocks = passiveSkillBlocks(check, check.stealth);
-                Object.assign(outcome.record, message.mes.includes(blocks.block) ? blocks : hidden);
+                const cue = message.mes.includes(blocks.block) ? blocks : hidden;
+                if (message.mes.includes(record.block + cue.block)) {
+                    record.block += cue.block;
+                    record.display += cue.display;
+                } else Object.assign(record, cue);
             }
+        }
+        if (narrative) {
+            const snapshot = { fullBlock: record.block, fullDisplay: record.display };
+            if (narrative.injected) Object.assign(narrative, snapshot);
+            else if (record.block) record.drawSnapshot = snapshot;
         }
         if (outcome) await refresh(current, outcome.changedIds, messageId);
         else if (message?.is_user && !message.is_system && !message.extra?.[SETTINGS_KEY] && message.mes?.trim()) {

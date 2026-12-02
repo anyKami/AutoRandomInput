@@ -340,7 +340,6 @@ test('chronicle renders with the master switch off, previews filters live, and f
     assert.equal(h.field('Markdown 预览').readOnly, true);
     h.set('版式','compact');
     assert.match(h.field('Markdown 预览').value,/前情提要/);
-    h.field('Markdown 预览').focus();
     h.chat[1].swipe_id = h.chat[2].swipe_id = 1;
     h.api.refresh();
     assert.doesNotMatch(h.field('Markdown 预览').value,/蓝签/);
@@ -350,4 +349,21 @@ test('chronicle renders with the master switch off, previews filters live, and f
     toggle.checked = true; toggle.dispatchEvent(new Event('change'));
     h.action('返回剧情');
     assert.equal(h.field('当前剧情张力').value,47);
+});
+
+for (const label of ['版式', 'Markdown 预览']) test(`chronicle defers background updates while interacting with ${label}`, async t => {
+    const h = panelFixture(t);
+    h.action('📜 导出冒险大事记');
+    const control = h.field(label), preview = h.field('Markdown 预览');
+    control.focus();
+    if (control === preview) { preview.selectionStart = 2; preview.selectionEnd = 7; }
+    h.chat[1].swipe_id = h.chat[2].swipe_id = 1;
+    h.api.refresh();
+    assert.equal(h.field(label), control);
+    assert.match(preview.value, /发现蓝签/);
+    if (control === preview) assert.deepEqual([preview.selectionStart, preview.selectionEnd], [2, 7]);
+    h.document.activeElement = null;
+    h.panel.dispatchEvent(new Event('focusout'));
+    await new Promise(queueMicrotask);
+    assert.doesNotMatch(h.field('Markdown 预览').value, /蓝签/);
 });

@@ -38,13 +38,25 @@ test('top N includes all tied boundary skills and avoids repeating the last roll
     assert.deepEqual(config, before);
 });
 
-test('disabled, empty or fatally invalid modifiers skip before RNG; probability miss consumes only its own draw', () => {
+test('disabled or entirely invalid sheets skip before RNG; probability miss consumes only its own draw', () => {
     for (const config of [sheet({ passiveEnabled: false }), sheet({ skills: [] }),
         sheet({ skills: [{ name: '缺值', modifier: null }] }), sheet({ skills: [{ name: '越界', modifier: 21 }] })]) {
         assert.equal(createPassiveSkillCheck(config, [], 0, samples()), null);
     }
     assert.equal(createPassiveSkillCheck(sheet({ passiveChance: 35 }), [], 0, samples(0.35)), null);
     assert.ok(createPassiveSkillCheck(sheet({ passiveChance: 35 }), [], 0, samples(0.3499, 0, 0.1)));
+});
+
+test('draft and invalid rows do not displace valid skills from the passive top N after a dice change', () => {
+    const config = sheet({ diceSides: 10, passiveTopCount: 2, skills: [
+        { name: '', modifier: null }, { name: '  ', modifier: 10 }, { name: '旧骰型', modifier: 20 },
+        { name: '缺值', modifier: null }, { name: '太低', modifier: -3 }, { name: '小数', modifier: 9.5 },
+        { name: '文本', modifier: '9' }, { name: '越界整数', modifier: Number.MAX_SAFE_INTEGER + 1 },
+        { name: ' 侦查 ', modifier: 10 }, { name: '观察', modifier: -2 },
+    ] });
+    for (const [draw, name] of [[0, '侦查'], [0.999, '观察']]) {
+        assert.equal(createPassiveSkillCheck(config, [], 0, samples(0, draw, 0.5))?.name, name);
+    }
 });
 
 test('passive DC scales from d20 baselines and uses the shared difficulty and critical rules', () => {

@@ -1111,6 +1111,53 @@ test('switching chat cancels an in-flight request awakened by scene change', asy
     assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY],undefined);
 });
 
+test('a scoped scene write that never commits stops polling after ten retries', async t => {
+    const { NARRATIVE_KEY } = await import('../narrative.js');
+    let reads = 0;
+    globalThis.Mvu = { getMvuData() { reads++; return { stat_data: { place: '城门' } }; } };
+    t.after(() => { delete globalThis.Mvu; });
+    const h = fixture();
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, scenePath: 'stat_data.place' };
+    await h.start(99, '', { triggerOnSceneChange: true });
+    await h.receive('抵达新地点');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const baseline = reads;
+    await h.emit('mag_before_message_update', { message_content: '抵达新地点', variables: { stat_data: { place: '钟楼' } } });
+    for (let i = 0; i < 20; i++) t.mock.timers.tick(1000);
+    assert.equal(reads - baseline, 11, 'one immediate read and ten retries');
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.ctx.chatMetadata[NARRATIVE_KEY].sceneValue, '城门');
+});
+
+for (const manual of [false, true]) test(`a new scene ${manual ? 'waits for manual regeneration' : 'immediately cancels an obsolete interval request'}`, async t => {
+    const { NARRATIVE_KEY } = await import('../narrative.js');
+    let place = '城门';
+    globalThis.Mvu = { getMvuData: () => ({ stat_data: { place } }) };
+    t.after(() => { delete globalThis.Mvu; });
+    const h = fixture(), old = deferred();
+    t.after(() => { h.controller.stop(); old.resolve(JSON.stringify(autoBundle())); });
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, scenePath: 'stat_data.place' };
+    await h.start(manual ? 99 : 1, '', { triggerOnSceneChange: true });
+    h.setRun(() => old.promise);
+    const pending = manual ? h.controller.regenerate() : undefined;
+    await h.receive('抵达钟楼');
+    assert.equal(h.requests.length, 2);
+    h.setRun(async () => JSON.stringify(autoBundle({ command: '检查钟楼' })));
+    place = '钟楼';
+    await h.emit('mag_variable_update_ended');
+    await h.emit('mag_variable_update_ended_for_zod');
+    await tick();
+    assert.equal(h.requests[1][1].signal.aborted, !manual);
+    assert.equal(h.requests.length, manual ? 2 : 3);
+    old.resolve(JSON.stringify(autoBundle({ command: '检查旧城门' })));
+    await pending; await tick();
+    assert.equal(h.requests.length, 3);
+    assert.match(h.requests[2][0][1].content, /当前场景变量（stat_data.place）：钟楼/);
+    const config = h.ctx.chatMetadata[NARRATIVE_KEY];
+    assert.equal(config.sceneGroupRevision, config.sceneRevision);
+    assert.equal(h.store.groups.find(group => group.id === config.sceneGroupId).rules[0].commands[0], '检查钟楼');
+});
+
 test('late scene writes wait for visible data; append uses the long group and leaves the expired scene inactive', async t => {
     const { NARRATIVE_KEY } = await import('../narrative.js');
     let place = '一层';

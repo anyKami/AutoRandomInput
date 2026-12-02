@@ -221,8 +221,10 @@ export function createPassiveSkillCheck(settings, chat, beforeId = chat.length, 
     const { passiveEnabled, passiveChance, passiveCooldown, passiveTopCount, passiveDifficulty } = normalizePassiveSettings(settings);
     const { skills, diceSides } = settings;
     if (!passiveEnabled || !SKILL_DICE.includes(diceSides) || !skills?.length) return null;
-    if (skills.some(skill => !Number.isSafeInteger(skill?.modifier) || skill.modifier < minSkillModifier(diceSides) || skill.modifier > diceSides)) return null;
-    const ranked = skills.filter(skill => typeof skill.name === 'string' && skill.name.trim()).sort((a, b) => b.modifier - a.modifier);
+    const minimum = minSkillModifier(diceSides);
+    const ranked = skills.filter(skill => typeof skill?.name === 'string' && skill.name.trim() &&
+        Number.isSafeInteger(skill.modifier) && skill.modifier >= minimum && skill.modifier <= diceSides)
+        .sort((a, b) => b.modifier - a.modifier);
     if (!ranked.length) return null;
 
     let previous, elapsed = 0;

@@ -92,7 +92,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
         const key = JSON.stringify([ctx.groupId != null ? null : ctx.characterId, ctx.groupId, ctx.chatId]);
         const changedChat = ctx.chatMetadata !== chatIdentity || key !== chatKey;
         if (changedChat) { journalOptions = {}; chatIdentity = ctx.chatMetadata; chatKey = key; view = 'home'; expanded = {}; correctionDrafts = new Map(); scrollByView = { home:0, settings:0 }; force = true; }
-        if (!force && view !== 'chronicle' && panel.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '')) { pending = true; return; }
+        if (!force && panel.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '')) { pending = true; return; }
         pending = false; if (!changedChat && !restoreView) snapshotOpen(); const scroll = changedChat ? 0 : restoreView ? scrollByView[view] : panel.scrollTop;
         const config = narrativeConfig(ctx), state = foldNarrative(ctx.chat, ctx.chat.length, { legacyReport: options.legacyReport }), store = ctx.extensionSettings[SETTINGS_KEY], auto = autoOracleState(ctx);
         let baseline = structuredClone(config);
@@ -130,7 +130,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             const recording = !config.enabled ? '剧情增强关闭，记录不运行' : !config.threadsEnabled ? '故事记录已关闭' : mvuReady ? '剧情记录可用' : '剧情记录等待 MVU';
             for (const text of [`随机指令：${store.enabled ? '已开启' : '已关闭'}`, `场景：${scene}`, recording]) statuses.append(el('span', text, 'ari-story-badge'));
             status.append(statuses);
-            status.append(button('📜 导出冒险大事记', () => {
+            status.append(button('\u{1F4DC} 导出冒险大事记', () => {
                 journalOptions.exportedAt = new Date().toLocaleString('zh-CN');
                 changeView('chronicle');
             }));

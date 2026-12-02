@@ -5,6 +5,7 @@ import { narrativeConfig, readStatPath, refreshNarrativeScene, saveNarrativeConf
 import { mvuApi } from './mvu-skills.js';
 
 const SAME_FLOOR = new Set(['regenerate', 'swipe', 'continue', 'append', 'appendFinal', 'first_message', 'quiet', 'impersonate']);
+const MAX_SCENE_WRITE_RETRIES = 10;
 const chatKey = ctx => JSON.stringify([ctx.groupId != null ? null : ctx.characterId, ctx.groupId, ctx.chatId]);
 
 // Append mode targets an existing group, never creates or changes a shared one.
@@ -55,6 +56,10 @@ export function installAutoOracle(getContext, service, {
         if (anchor.replacement || previous == null || scene.sceneRevision === revision || auto.lastTriggeredSceneRevision === scene.sceneRevision) return;
         auto.lastTriggeredSceneRevision = scene.sceneRevision;
         auto.progress = 0; save(auto);
+        if (task && !task.manual && !task.cancelled && task.sceneRevision !== scene.sceneRevision) {
+            task.cancelled = true;
+            service.cancel();
+        }
         queued = true; queuedManual = false; queuedScene = { ...anchor, revision: scene.sceneRevision };
         onChange(); void pump();
     }
@@ -74,7 +79,7 @@ export function installAutoOracle(getContext, service, {
             observeScene(anchor);
             const awaitingWrite = expected !== undefined &&
                 JSON.stringify(narrativeConfig(anchor.ctx).sceneValue) !== JSON.stringify(expected);
-            if (attempt < 3 || awaitingWrite) {
+            if (attempt < (awaitingWrite ? MAX_SCENE_WRITE_RETRIES : 3)) {
                 sceneTimer = setTimeout(() => readCommitted(attempt + 1), [0, 100, 400, 1000][Math.min(attempt, 3)]);
                 sceneTimer.unref?.();
             }
@@ -122,7 +127,7 @@ export function installAutoOracle(getContext, service, {
         if (sceneAnchor && (!settings.triggerOnSceneChange || !narrative.enabled || sceneAnchor.path !== narrative.scenePath ||
             sceneAnchor.revision !== narrative.sceneRevision || ctx.chat[sceneAnchor.id] !== sceneAnchor.message ||
             (sceneAnchor.message.swipe_id ?? 0) !== sceneAnchor.swipe || sceneAnchor.message.mes !== sceneAnchor.text)) return;
-        const job = { cancelled: false, sceneRevision: narrative.sceneRevision, sceneGroupId: narrative.sceneGroupId,
+        const job = { manual, cancelled: false, sceneRevision: narrative.sceneRevision, sceneGroupId: narrative.sceneGroupId,
             appendMode: settings.appendMode };
         task = job; onChange();
         try {

@@ -5,6 +5,7 @@ import { SKILL_SETTINGS_KEY, normalizeSkillSettings, skillPacket } from '../skil
 import { SETTINGS_KEY, normalizeSettings } from '../core.js';
 import { installSendHooks } from '../send.js';
 import { createSkillGroup, loadSkillGroup } from '../skill-groups.js';
+import { NARRATIVE_KEY } from '../narrative.js';
 
 function fixture(host) {
     const listeners = new Map();
@@ -285,6 +286,52 @@ test('a rewritten passive prompt never starts cooldown; sending from script stil
     assert.equal(next.extra.auto_random_input.passiveSkill.injected, true);
     assert.match(next.mes, /顿悟/);
 });
+
+for (const delivery of ['no candidate', 'direct without candidate', 'both', 'only narrative', 'only passive', 'neither']) {
+    test(`narrative and passive injection reflect the delivered blocks and restore them on rollback: ${delivery}`, async t => {
+        const h = fixture({});
+        Object.assign(h.ctx.chatMetadata[SKILL_SETTINGS_KEY], { enabled: false, passiveEnabled: true, passiveChance: 100, passiveTopCount: 1 });
+        const settings = h.ctx.extensionSettings[SETTINGS_KEY], group = settings.groups[0];
+        settings.enabled = true; settings.stealthMode = false;
+        group.rules[0].diceSides = 1;
+        group.rules[0].commands[0] = '查看钟楼';
+        const hasCandidate = !delivery.includes('candidate');
+        h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, longGroupId: hasCandidate ? group.id : null };
+        const emit = (event, ...args) => h.ctx.eventSource.emit(event, ...args);
+        const rng = t.mock.method(Math, 'random', () => 0.9);
+        await h.install();
+        const source = h.input.value;
+        if (delivery !== 'direct without candidate') {
+            await emit('before', 'normal');
+            const passiveStart = h.input.value.indexOf('\n\n> **被动直觉暗骰**');
+            assert.ok(passiveStart >= source.length);
+            if (delivery === 'only passive') h.input.value = source + h.input.value.slice(passiveStart);
+            if (delivery === 'only narrative') h.input.value = h.input.value.slice(0, passiveStart);
+            if (delivery === 'neither') h.input.value = source;
+        }
+        const first = await h.commit(), record = first.extra[SETTINGS_KEY], delivered = first.mes;
+        const gotCommand = delivery === 'both' || delivery === 'only narrative';
+        const gotCue = delivery !== 'only narrative' && delivery !== 'neither';
+        assert.equal(record.narrative.candidates.length, Number(hasCandidate));
+        assert.equal(delivered.includes('查看钟楼'), gotCommand);
+        assert.equal(delivered.includes('凭借【撬锁】'), gotCue);
+        assert.equal(record.narrative.injected, gotCommand);
+        assert.equal(record.passiveSkill.injected, gotCue);
+        assert.equal(record.block, delivered.slice(source.length));
+        const display = record.display;
+        h.input.value = '离开此地';
+        await h.commit();
+        assert.equal(first.mes, source);
+        const calls = rng.mock.callCount();
+        h.ctx.chat = JSON.parse(JSON.stringify([first]));
+        await emit('chat');
+        for (const type of ['regenerate', 'swipe', 'continue']) await emit('before', type);
+        const restored = h.ctx.chat[0];
+        assert.equal(restored.mes, delivered);
+        assert.equal(restored.extra[SETTINGS_KEY].display, display);
+        assert.equal(rng.mock.callCount(), calls);
+    });
+}
 
 test('disabling all features after a passive success cleans the old cue and restores exactly the delivered mixture on rollback', async t => {
     for (const keepOnlyCue of [false, true]) {
