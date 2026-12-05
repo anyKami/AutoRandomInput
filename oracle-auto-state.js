@@ -20,15 +20,22 @@ export function readDeckSignature(value) {
     return null;
 }
 
+// Older builds used first/even; also accept prefix/spread in saved settings.
+export function autoCommandMapping(mapping, drawMode) {
+    if (drawMode === 'deck') return 'prefix';
+    return mapping === 'even' || mapping === 'spread' ? 'even' : 'first';
+}
+
 export function normalizeAutoOracle(value = {}) {
     const triggerMode = ['deck', 'both'].includes(value?.triggerMode) ? value.triggerMode : 'floor';
     const commandCount = Number.isSafeInteger(value?.commandCount) && value.commandCount >= 1 && value.commandCount <= 100 ? value.commandCount : 10;
     const threshold = value?.deckThreshold;
+    const drawMode = triggerMode !== 'floor' || value?.drawMode === 'deck' ? 'deck' : 'dice';
     return {
         enabled: value?.enabled === true,
         startMode: value?.startMode === 'wait' ? 'wait' : 'immediate',
         triggerMode,
-        drawMode: triggerMode !== 'floor' || value?.drawMode === 'deck' ? 'deck' : 'dice',
+        drawMode,
         deckThreshold: Number.isSafeInteger(threshold) && threshold >= 0 && threshold <= 99 &&
             (triggerMode === 'floor' || threshold < commandCount) ? threshold : 0,
         lastTriggeredDeckSignature: typeof value?.lastTriggeredDeckSignature === 'string' ? value.lastTriggeredDeckSignature : null,
@@ -37,7 +44,7 @@ export function normalizeAutoOracle(value = {}) {
         interval: Number.isSafeInteger(value?.interval) && value.interval > 0 ? value.interval : 1,
         commandCount,
         diceSides: [1,2,3,4,5,6,7,8,9,10,20,100].includes(value?.diceSides) ? value.diceSides : 20,
-        mapping: value?.mapping === 'even' ? 'even' : 'first',
+        mapping: autoCommandMapping(value?.mapping, drawMode),
         ruleCount: Number.isSafeInteger(value?.ruleCount) && value.ruleCount >= 1 && value.ruleCount <= 10 ? value.ruleCount : 3,
         prompt: typeof value?.prompt === 'string' ? value.prompt : '',
         progress: Number.isSafeInteger(value?.progress) && value.progress >= 0 ? value.progress : 0,

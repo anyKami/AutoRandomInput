@@ -5,7 +5,7 @@
         <path d="M20 2 38 13v18L20 42 2 31V13L20 2Z M2 13l18 10 18-10 M20 23v19 M20 2v21" />
         <circle cx="20" cy="23" r="3" />
       </svg>
-      <div><span class="ari-eyebrow">AUTO RANDOM INPUT</span><h2 id="ari-title">随机指令工作台 3.4.0</h2></div>
+      <div><span class="ari-eyebrow">AUTO RANDOM INPUT</span><h2 id="ari-title">随机指令工作台 4.0.0</h2></div>
     </div>
     <div class="ari-header-actions">
       <button id="ari-transfer-toggle" type="button" aria-expanded="false" aria-controls="ari-transfer-panel">导入 / 导出</button>
@@ -92,6 +92,14 @@
       <section class="ari-group-section">
         <label class="ari-section-label" for="ari-skill-group">技能配置组 <span id="ari-skill-group-count"></span></label>
         <select id="ari-skill-group" aria-label="技能配置组"></select>
+        <div id="ari-skill-switch-confirm" class="ari-story-notice" hidden>
+          <p id="ari-skill-switch-message" role="status"></p>
+          <div class="ari-group-actions">
+            <button id="ari-skill-switch-save" type="button">先保存到当前组再切换</button>
+            <button id="ari-skill-switch-discard" type="button">放弃修改并覆盖载入</button>
+            <button id="ari-skill-switch-cancel" type="button">取消</button>
+          </div>
+        </div>
         <div class="ari-group-actions">
           <button type="button" data-skill-group-action="new">＋ 新建</button>
           <button type="button" data-skill-group-action="copy">另存为</button>
@@ -116,16 +124,24 @@
           <div class="ari-form-actions"><button id="ari-skill-group-cancel" type="button">取消</button><button id="ari-skill-group-confirm" class="ari-primary" type="submit">确定</button></div>
         </form>
       </section>
-      <label class="ari-toggle"><input id="ari-skills-enabled" type="checkbox"><span class="ari-switch"></span><span id="ari-skills-enabled-label">主动检定已关闭</span></label>
-      <p id="ari-skills-status" class="ari-skill-note" role="status"></p>
-      <div class="ari-skill-options">
-        <label for="ari-skills-dice">统一骰型<select id="ari-skills-dice"><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
-        <label for="ari-skills-mode">判定频率<select id="ari-skills-mode"><option value="challenge">有明确挑战时</option><option value="every">每轮判定</option></select></label>
-        <label for="ari-skills-max">每轮检定上限<select id="ari-skills-max"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
-        <label for="ari-skills-difficulty">全局检定难度<select id="ari-skills-difficulty"><option value="easy">简单</option><option value="normal" selected>普通</option><option value="harder">较难</option><option value="hard">困难</option><option value="extreme">极难</option></select></label>
-      </div>
-      <p id="ari-skills-difficulty-note" class="ari-skill-note"></p>
-      <label class="ari-toggle"><input id="ari-skills-criticals" type="checkbox" checked><span class="ari-switch"></span><span>自然极值强制成败（默认开启）</span></label>
+      <fieldset class="ari-skill-settings">
+        <legend>通用设置（主动与被动共用）</legend>
+        <div class="ari-skill-options">
+          <label for="ari-skills-dice">统一骰型<select id="ari-skills-dice"><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
+          <label for="ari-skills-difficulty">全局检定难度<select id="ari-skills-difficulty"><option value="easy">简单</option><option value="normal" selected>普通</option><option value="harder">较难</option><option value="hard">困难</option><option value="extreme">极难</option></select></label>
+        </div>
+        <p id="ari-skills-difficulty-note" class="ari-skill-note"></p>
+        <label class="ari-toggle"><input id="ari-skills-criticals" type="checkbox" checked><span class="ari-switch"></span><span>自然极值强制成败（默认开启）</span></label>
+      </fieldset>
+      <fieldset class="ari-skill-settings">
+        <legend>主动技能检定（需 MVU）</legend>
+        <label class="ari-toggle"><input id="ari-skills-enabled" type="checkbox"><span class="ari-switch"></span><span id="ari-skills-enabled-label">主动检定已关闭</span></label>
+        <div class="ari-skill-options">
+          <label for="ari-skills-mode">判定频率<select id="ari-skills-mode"><option value="challenge">有明确挑战时</option><option value="every">每轮判定</option></select></label>
+          <label for="ari-skills-max">每轮检定上限<select id="ari-skills-max"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+        </div>
+        <p id="ari-skills-status" class="ari-skill-note" role="status"></p>
+      </fieldset>
       <label class="ari-toggle"><input id="ari-skills-show-mechanics" type="checkbox"><span class="ari-switch"></span><span>允许正文公开骰点、DC、故事线与幕次术语（当前聊天，与剧情设置同步）</span></label>
       <details class="ari-skill-help-details">
         <summary>规则与样板说明</summary>
@@ -150,11 +166,13 @@
       <div class="ari-editor-heading"><div><span class="ari-eyebrow">PROTAGONIST SKILLS</span><h3 id="ari-skills-title">主角技能</h3></div><span class="ari-save-status"><span></span>当前聊天自动保存</span></div>
       <p id="ari-skill-range" class="ari-skill-note"></p>
       <p id="ari-skill-migration-note" class="ari-skill-note" hidden>已升级为加值与 DC 检定：旧技能值已重设为默认加值，原配置快照已保留；之后的编辑不会被再次重置。</p>
-      <label class="ari-section-label" for="ari-skill-point-limit">总加值预算</label>
-      <div class="ari-point-controls"><input id="ari-skill-point-limit" type="number" min="0" step="1" aria-label="总加值预算"><button id="ari-use-point-suggestion" type="button">使用推荐值</button><button id="ari-randomize-skills" type="button">随机分配加值</button></div>
-      <p id="ari-skill-point-total" class="ari-skill-note" role="status"></p>
-      <p id="ari-skill-point-suggestion" class="ari-skill-note"></p>
-      <p class="ari-skill-note">随机分配允许负加值，尽量用满净预算，每项遵守上下限。预算高于「技能数 × 骰面数」时，剩余点数保留。</p>
+      <details class="ari-skill-budget">
+        <summary><span id="ari-skill-point-total" role="status"></span> · 调整预算 / 随机分配</summary>
+        <label class="ari-section-label" for="ari-skill-point-limit">总加值预算</label>
+        <div class="ari-point-controls"><input id="ari-skill-point-limit" type="number" min="0" step="1" aria-label="总加值预算"><button id="ari-use-point-suggestion" type="button">使用推荐值</button><button id="ari-randomize-skills" type="button">随机分配加值</button></div>
+        <p id="ari-skill-point-suggestion" class="ari-skill-note"></p>
+        <p class="ari-skill-note">随机分配允许负加值，尽量用满净预算，每项遵守上下限。预算高于「技能数 × 骰面数」时，剩余点数保留。</p>
+      </details>
       <div class="ari-skill-row ari-skill-table-heading"><span>技能名称</span><span>技能加值</span><span></span></div>
       <div id="ari-skills-grid"></div>
       <p id="ari-skills-empty" class="ari-skill-note">添加主角拥有的技能，让 AI 按剧情选择下一轮需要检定的项目。</p>
@@ -197,12 +215,19 @@
         <label class="ari-oracle-field"><span>每骰指令条数</span><input id="ari-auto-oracle-command-count" type="number" min="1" max="100" step="1" required value="10"></label>
         <label class="ari-oracle-field"><span>骰子数量</span><input id="ari-auto-oracle-rule-count" type="number" min="1" max="10" step="1" required value="3"></label>
         <label class="ari-oracle-field"><span>骰子面数</span><select id="ari-auto-oracle-dice-sides"><option value="1">d1</option><option value="2">d2</option><option value="3">d3</option><option value="4">d4</option><option value="5">d5</option><option value="6">d6</option><option value="7">d7</option><option value="8">d8</option><option value="9">d9</option><option value="10">d10</option><option value="20" selected>d20</option><option value="100">d100</option></select></label>
-        <label class="ari-oracle-field"><span>指令映射</span><select id="ari-auto-oracle-mapping"><option value="first">前 N 点有指令，后续留空</option><option value="even">均匀覆盖所有点数</option></select></label>
+        <label id="ari-auto-oracle-mapping-choice" class="ari-oracle-field"><span>指令映射</span><select id="ari-auto-oracle-mapping"><option value="first">前 N 点有指令，后续留空</option><option value="even">均匀覆盖所有点数</option></select></label>
+        <p id="ari-auto-oracle-mapping-note" class="ari-skill-note" hidden>牌库模式按 1 条指令 = 1 张牌装入，空白槽位自动跳过。</p>
         <label class="ari-toggle"><input id="ari-auto-oracle-scene" type="checkbox" aria-describedby="ari-auto-scene-help"><span class="ari-switch"></span><span>场景变量变化时立即自动生成新场景指令</span></label>
-        <p id="ari-auto-scene-help" class="ari-skill-note">需开启剧情增强并填写场景变量路径，从下次换场生效。跟随场景追加时，依次使用当前幕绑定组、有效场景组、平时组。</p>
-        <label class="ari-toggle"><input id="ari-auto-oracle-append" type="checkbox"><span class="ari-switch"></span><span>在现有指令后追加（不新建配置组）</span></label>
-        <label id="ari-auto-oracle-replace-choice" class="ari-oracle-field"><span>每次替换的目标</span><select id="ari-auto-oracle-replace-target"></select></label>
-        <label id="ari-auto-oracle-append-choice" class="ari-oracle-field" hidden><span>追加到哪个组</span><select id="ari-auto-oracle-append-target"></select></label>
+        <p id="ari-auto-scene-help" class="ari-skill-note">从下一次场景变量变化时生效。</p>
+        <div id="ari-auto-oracle-scene-warning" class="ari-story-notice" hidden>
+          <span id="ari-auto-oracle-scene-requirements" role="status"></span>
+          <button type="button" id="ari-auto-oracle-open-narrative">前往剧情设置</button>
+        </div>
+        <label class="ari-oracle-field"><span>保存位置</span><select id="ari-auto-oracle-placement">
+          <option value="dedicated">本聊天专用自动组</option><option value="append">追加到指定配置组末尾</option><option value="replace">替换指定配置组</option>
+        </select></label>
+        <label id="ari-auto-oracle-replace-choice" class="ari-oracle-field" hidden><span>目标配置组</span><select id="ari-auto-oracle-replace-target"></select></label>
+        <label id="ari-auto-oracle-append-choice" class="ari-oracle-field" hidden><span>目标配置组</span><select id="ari-auto-oracle-append-target"></select></label>
         <p id="ari-auto-oracle-append-note" class="ari-skill-note"></p>
         <label class="ari-oracle-field"><span>自定义提示词（可留空）</span><textarea id="ari-auto-oracle-prompt" rows="4" maxlength="6000" placeholder="留空时根据近期剧情和世界书设定，为接下来几轮生成随机指令。"></textarea></label>
         <p class="ari-skill-note">生成会调用一次故事神谕，沿用神谕的资料来源和超时设置。已生成的内容在关闭后仍可使用。</p>
@@ -215,7 +240,10 @@
     <section class="ari-transfer-card">
       <h3>生成默认设置</h3>
       <p class="ari-skill-note">对话楼层、隐藏消息与正则沿用神谕读取规则，再保留最近的指定字符数。默认只读绑定世界书中当前激活的条目。</p>
-      <div id="ari-oracle-settings" class="ari-oracle-fields"></div>
+      <div id="ari-oracle-settings">
+        <div id="ari-oracle-basic-fields" class="ari-oracle-fields"></div>
+        <details id="ari-oracle-advanced-defaults"><summary>高级生成参数与字数上限</summary><div id="ari-oracle-advanced-fields" class="ari-oracle-fields"></div></details>
+      </div>
       <p id="ari-oracle-settings-status" role="status"></p>
       <button id="ari-oracle-reset" type="button">恢复神谕生成默认设置</button>
     </section>
@@ -232,12 +260,15 @@
     <p id="ari-oracle-status" role="status" aria-live="polite"></p>
     <p id="ari-oracle-notes" class="ari-skill-note"></p>
     <div id="ari-oracle-preview"></div>
-    <details id="ari-oracle-json-section" hidden><summary>编辑草稿 JSON</summary><label class="ari-oracle-field"><span>完整配置（可直接修正或复制）</span><textarea id="ari-oracle-json" rows="12" spellcheck="false"></textarea></label></details>
     <p id="ari-oracle-validation" role="status" aria-live="polite"></p>
-    <details><summary>原始回复</summary><pre id="ari-oracle-raw"></pre></details>
-    <details><summary>本次发出的请求（仅本次窗口保留）</summary><pre id="ari-oracle-request"></pre></details>
+    <details id="ari-oracle-debug"><summary>高级调试与原始 JSON（排查问题用）</summary>
+      <details id="ari-oracle-json-section" hidden><summary>编辑草稿 JSON</summary><label class="ari-oracle-field"><span>完整配置（可直接修正或复制）</span><textarea id="ari-oracle-json" rows="12" spellcheck="false"></textarea></label></details>
+      <details><summary>原始回复</summary><pre id="ari-oracle-raw"></pre></details>
+      <details><summary>本次发出的请求（仅本次窗口保留）</summary><pre id="ari-oracle-request"></pre></details>
+    </details>
     <section class="ari-transfer-card">
       <label id="ari-oracle-select-random-label" class="ari-transfer-choice" hidden><input id="ari-oracle-select-random" type="checkbox" checked><span>选用生成的随机指令组</span></label>
+      <label id="ari-oracle-destination-label" class="ari-oracle-field" hidden><span>随机指令保存去向</span><select id="ari-oracle-destination"><option value="scene">保存并设为当前场景组</option><option value="long">保存并设为平时组</option><option value="library">仅保存到配置组（不改动剧情增强绑定）</option></select></label>
       <label id="ari-oracle-enable-random-label" class="ari-transfer-choice"><input id="ari-oracle-enable-random" type="checkbox"><span>应用后开启随机指令</span></label>
       <label id="ari-oracle-load-skills-label" class="ari-transfer-choice" hidden><input id="ari-oracle-load-skills" type="checkbox" checked><span>载入生成的技能表</span></label>
       <label id="ari-oracle-enable-skills-label" class="ari-transfer-choice"><input id="ari-oracle-enable-skills" type="checkbox"><span>应用后开启技能检定</span></label>
@@ -253,6 +284,11 @@
     <div class="ari-transfer-grid">
       <section class="ari-transfer-card">
         <h4>导出当前配置</h4>
+        <label for="ari-export-source">导出对象</label>
+        <select id="ari-export-source">
+          <option value="random">导出随机与剧情配置</option>
+          <option value="skills">导出技能配置</option>
+        </select>
         <p id="ari-export-current-note"></p>
         <label for="ari-export-name">导出名称</label>
         <input id="ari-export-name" type="text" autocomplete="off">

@@ -46,7 +46,14 @@ const selectedRule = () => {
 };
 
 function renderRoutingNote() {
-    $('#ari-narrative-routing-note').hidden = context().chatMetadata?.[NARRATIVE_KEY]?.enabled !== true;
+    const enabled = context().chatMetadata?.[NARRATIVE_KEY]?.enabled === true;
+    const note = $('#ari-narrative-routing-note');
+    if (note.hidden === enabled) {
+        note.hidden = !enabled;
+        renderGroups();
+        renderRules();
+        renderCommands();
+    }
 }
 
 function setMasterEnabled(enabled) {
@@ -79,6 +86,7 @@ function renderDrawStatus() {
     $('#ari-shuffle').hidden = !deck;
     if (deck) {
         const counts = deckStatus(rule, history);
+        $('#ari-probability').textContent = counts ? `共 ${counts.total} 张有效牌` : '范围待修正';
         status.textContent = !counts ? '请先修正规则范围' : `剩余 ${counts.remaining} / ${counts.total} 张${!counts.available ? ' · 牌库已全部耗尽' : !counts.remaining ? ' · 下次抽取自动洗牌' : ''}`;
         $('#ari-shuffle').disabled = !counts?.available || counts.remaining === counts.available;
     }
@@ -151,8 +159,13 @@ function renderRangeValidation() {
         row.dataset.invalid = String(!!error);
         row.dataset.range = entry?.range ?? '';
         row.querySelector('input').setAttribute('aria-invalid', String(!!error));
-        row.querySelector('.ari-range-info').textContent = error ? '范围待修正' : entry
-            ? `${entry.end - entry.start + 1}${rule.drawMode === 'deck' ? ' 点权重' : '%'}${entry.command.trim() ? '' : ' · 空白跳过'}` : '空白行不参与';
+        const deck = rule.drawMode === 'deck';
+        let info = deck ? '空白槽位（不加入牌库）' : '空白行不参与';
+        if (entry) {
+            info = `${entry.end - entry.start + 1}${deck ? ' 点权重' : '%'}`;
+            if (!entry.command.trim()) info += deck ? ' · 不加入牌库' : ' · 空白跳过';
+        }
+        row.querySelector('.ari-range-info').textContent = error ? '范围待修正' : info;
         const message = row.querySelector('.ari-range-error');
         message.hidden = !error;
         message.textContent = error?.message ?? '';
@@ -186,7 +199,7 @@ function renderRanges() {
             (next ?? $('#ari-add-range')).focus();
         });
         mountMetadataEditor(row, () => entry.metadata, value => { entry.metadata = value; renderDrawStatus(); save(); },
-            { getThreads: () => foldNarrative(context().chat).threads });
+            { narrativeEnabled: context().chatMetadata?.[NARRATIVE_KEY]?.enabled === true, getThreads: () => foldNarrative(context().chat).threads });
         list.append(row);
     });
 }
@@ -237,11 +250,13 @@ function renderCommands() {
     $('#ari-sides').value = String(rule.diceSides);
     const deck = rule.drawMode === 'deck';
     $('#ari-draw-mode').value = deck ? 'deck' : 'dice';
-    $('#ari-blank-hint').textContent = deck ? '空白命令不入牌库' : '空白命令 · 投中跳过';
+    $('#ari-blank-hint').textContent = deck
+        ? `抽完自动洗牌，空白槽位不入牌库${rule.diceSides === 100 ? '，按区间宽度加权抽取' : ''}`
+        : '空白命令 · 投中跳过';
     $('#ari-dice-label').textContent = `D${rule.diceSides}`;
     $('#ari-range').textContent = rule.diceSides === 1 ? '1' : `1–${rule.diceSides}`;
-    $('#ari-probability').textContent = deck ? (rule.diceSides === 100 ? '范围宽度' : '等权') : `${Number((100 / rule.diceSides).toFixed(2))}%`;
-    $('#ari-probability-label').textContent = deck ? '抽牌权重' : rule.diceSides === 100 ? '每点概率' : '每条概率';
+    if (!deck) $('#ari-probability').textContent = `${Number((100 / rule.diceSides).toFixed(2))}%`;
+    $('#ari-probability-label').textContent = deck ? '牌库模式' : rule.diceSides === 100 ? '每点概率' : '每条概率';
     $('#ari-range-editor').hidden = rule.diceSides !== 100;
     const grid = $('#ari-command-grid');
     grid.hidden = rule.diceSides === 100;
@@ -252,12 +267,12 @@ function renderCommands() {
         const card = document.createElement('article');
         card.className = 'ari-command-card';
         card.dataset.index = String(index);
-        card.innerHTML = `<div class="ari-card-heading"><span class="ari-card-number">${String(index + 1).padStart(2, '0')}</span><label for="ari-command-${index}">命令 ${index + 1}</label><span class="ari-card-state"></span></div><textarea id="ari-command-${index}" rows="3" placeholder="填写命中这个编号时要追加的命令…" spellcheck="false"></textarea>`;
+        card.innerHTML = `<div class="ari-card-heading"><span class="ari-card-number">${String(index + 1).padStart(2, '0')}</span><label for="ari-command-${index}">命令 ${index + 1}</label><span class="ari-card-state"></span></div><textarea id="ari-command-${index}" rows="3" placeholder="${deck ? '空白槽位（不加入牌库）' : '填写命中这个编号时要追加的命令…'}" spellcheck="false"></textarea>`;
         const input = card.querySelector('textarea');
         input.value = text;
         const update = () => {
             card.dataset.filled = String(!!input.value.trim());
-            card.querySelector('.ari-card-state').textContent = input.value.trim() ? '已填写' : '空白跳过';
+            card.querySelector('.ari-card-state').textContent = input.value.trim() ? '已填写' : deck ? '不加入牌库' : '空白跳过';
         };
         input.addEventListener('input', () => {
             rule.commands[index] = input.value;
@@ -267,13 +282,13 @@ function renderCommands() {
         });
         update();
         mountMetadataEditor(card, () => rule.commandMetadata[index], value => { rule.commandMetadata[index] = value; renderDrawStatus(); save(); },
-            { persistentAllowed: rule.diceSides === 1, getThreads: () => foldNarrative(context().chat).threads });
+            { persistentAllowed: rule.diceSides === 1, narrativeEnabled: context().chatMetadata?.[NARRATIVE_KEY]?.enabled === true, getThreads: () => foldNarrative(context().chat).threads });
         grid.append(card);
     });
     if (rule.diceSides === 100) renderRanges();
     const hint = $('#ari-hidden-hint');
     hint.hidden = rule.diceSides === 100 || rule.diceSides === rule.commands.length;
-    hint.textContent = hint.hidden ? '' : `第 ${rule.diceSides + 1}–${rule.commands.length} 条已收起，内容仍保留。调大骰子面数即可恢复。`;
+    hint.textContent = hint.hidden ? '' : `超出当前骰面的备用条目：第 ${rule.diceSides + 1}–${rule.commands.length} 条。调大骰子面数即可恢复。`;
     renderCounter();
     renderLastRoll();
 }
@@ -527,7 +542,10 @@ async function init() {
             onApply: () => { selectedRuleId = ''; closeGroupForm(); render(); },
             onChatChange: () => { selectedRuleId = ''; closeGroupForm(); render(); },
         });
-    autoOracleUI = mountAutoOracleUI(dialog, context, autoOracle, setMasterEnabled);
+    autoOracleUI = mountAutoOracleUI(dialog, context, autoOracle, setMasterEnabled, () => {
+        $('#ari-tab-narrative').click();
+        narrativeUI.openSettings({ focusScenePath: true });
+    });
     mountConfigTransferUI(dialog, context, () => {
         renderGroups();
         skillUI.renderGroups();

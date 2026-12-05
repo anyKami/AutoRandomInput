@@ -6,7 +6,7 @@ import { importConfigBundle } from './config-transfer.js';
 import { mvuApi } from './mvu-skills.js';
 import { normalizeOracleSettings, oracleMessages, parseOracleReply, validateGeneratedConfig, validateOracleDraft } from './oracle-config.js';
 import { selectRandomGroup } from './oracle-auto-state.js';
-import { foldNarrative, narrativeConfig, saveNarrativeConfig, summarizeThreads } from './narrative.js';
+import { foldNarrative, narrativeConfig, refreshNarrativeScene, saveNarrativeConfig, summarizeThreads } from './narrative.js';
 import { setArcBeat } from './story-arc.js';
 
 export function oracleCapabilities(api) {
@@ -37,6 +37,12 @@ function chatOwner(ctx) {
     return JSON.stringify([owner, ctx.chatId, ctx.chatMetadata?.integrity ?? null]);
 }
 
+function latestMvuData(ctx, host) {
+    let index = (ctx.chat?.length ?? 0) - 1;
+    while (index >= 0 && ctx.chat[index]?.is_system) index--;
+    return index >= 0 ? mvuApi(host)?.getMvuData({ type: 'message', message_id: index }) : null;
+}
+
 export async function collectOracleContext(api, ctx, options, host = globalThis) {
     const blocks = [], notes = [];
     const add = (title, raw, max, tail = false) => {
@@ -51,9 +57,10 @@ export async function collectOracleContext(api, ctx, options, host = globalThis)
         try { add(title, await api.context[method](...args), limit, tail); }
         catch { notes.push(`${title}读取失败，本次未附带。`); }
     }
-    if (options.includeCard) await read('角色卡及人设', 'buildCardSection', [ctx], 16000);
+    if (options.includeCard) await read('角色卡及人设', 'buildCardSection', [ctx], options.cardLimit ?? 16000);
     if (options.includeTranscript) {
-        const context = { ...ctx, chat: ctx.chat.map(message => {
+        const messages = options.transcriptCount > 0 ? ctx.chat.slice(-options.transcriptCount) : ctx.chat;
+        const context = { ...ctx, chat: messages.map(message => {
             const block = selectedExtra(message)?.[SETTINGS_KEY]?.block;
             return { ...message, mes: block && message.mes?.includes(block) ? message.mes.replace(block, '') : message.mes };
         }) };
@@ -62,9 +69,7 @@ export async function collectOracleContext(api, ctx, options, host = globalThis)
     if (options.worldInfo !== 'off') await read('世界书相关条目', 'buildWorldInfo', [{ forceMode: options.worldInfo }], options.worldInfoLimit);
     if (options.includeMvu) {
         try {
-            let index = ctx.chat.length - 1;
-            while (index >= 0 && ctx.chat[index]?.is_system) index--;
-            const data = index >= 0 ? mvuApi(host)?.getMvuData({ type: 'message', message_id: index }) : null;
+            const data = latestMvuData(ctx, host);
             if (data?.stat_data) {
                 const copy = JSON.parse(JSON.stringify(data.stat_data));
                 delete copy.随机指令工作台;
@@ -158,7 +163,7 @@ export function createOracleService(getContext, skillService, host = globalThis,
                 if (automatic && automaticOptions.sceneHint) context.blocks.push(automaticOptions.sceneHint);
                 if (!context.blocks.length && !String(requirements ?? '').trim())
                     throw new Error('没有读到剧情资料。可填写本次要求，或在设置中开启可用的上下文来源。');
-                const messages = oracleMessages(target, options, requirements, context.blocks, { automatic, ...automaticOptions, narrative: narrative.enabled });
+                const messages = oracleMessages(target, options, requirements, context.blocks, { automatic, ...automaticOptions });
                 const raw = await api.run(messages, { signal: ctl.signal, maxTokens: options.maxTokens,
                     onDelta: full => {
                         if (id === sequence && !ctl.signal.aborted && isCurrent(scope)) onProgress(String(full ?? '').length);
@@ -169,7 +174,7 @@ export function createOracleService(getContext, skillService, host = globalThis,
                 try {
                     draft.value = parseOracleReply(raw);
                     const parsed = automatic ? validateGeneratedConfig(draft.value, target, options) : validateOracleDraft(draft.value, target);
-                    if (automatic && narrative.enabled && target !== 'arc') for (const group of parsed.randomGroups) for (const rule of group.rules) {
+                    if (automatic && target !== 'arc') for (const group of parsed.randomGroups) for (const rule of group.rules) {
                         for (const meta of [...(rule.commandMetadata ?? []), ...rule.ranges.map(row => row.metadata)].filter(Boolean)) {
                             if (meta.persistent) throw new Error('自动生成不能创建常驻指令。');
                             if (meta.threadId && !threads.some(thread => thread.id === meta.threadId)) throw new Error('神谕关联了不存在或未活跃的剧情线。');
@@ -188,7 +193,7 @@ export function createOracleService(getContext, skillService, host = globalThis,
             finally { clearTimeout(timeout); if (current === ctl) current = null; gate.release(ctl); }
         },
         apply(value, { enableRandom = false, enableSkills = false, enableArc = false, saveOnly = false,
-            applyRandom = true, loadSkills = true } = {}) {
+            applyRandom = true, loadSkills = true, randomDestination = 'scene' } = {}) {
             if (!valid()) throw new Error('预览已过期或已经保存，请重新生成。');
             const bundle = automatic ? validateGeneratedConfig(value, draft.target, draft.options) : validateOracleDraft(value, draft.target);
             const ctx = getContext();
@@ -208,7 +213,10 @@ export function createOracleService(getContext, skillService, host = globalThis,
                 saveNarrativeConfig(ctx, config);
                 return {arc:config.arc};
             }
-            const selectRandom = !saveOnly && applyRandom && !!bundle.randomGroups.length;
+            const narrative = narrativeConfig(ctx);
+            const destination = narrative.enabled ? randomDestination : 'active';
+            if (narrative.enabled && !['scene', 'long', 'library'].includes(destination)) throw new Error('请选择随机指令保存去向。');
+            const selectRandom = !saveOnly && applyRandom && destination !== 'library' && !!bundle.randomGroups.length;
             const selectSkills = !saveOnly && loadSkills && !!bundle.skillGroups.length;
             // Prepare both libraries and the sheet before mutating either store.
             const random = structuredClone(ctx.extensionSettings[SETTINGS_KEY]);
@@ -236,7 +244,7 @@ export function createOracleService(getContext, skillService, host = globalThis,
             }
             let sheet;
             if (selectRandom) {
-                random.activeGroupId = added.randomGroups[0].id;
+                if (destination === 'active') random.activeGroupId = added.randomGroups[0].id;
                 if (enableRandom) random.enabled = true;
             }
             if (selectSkills) {
@@ -249,10 +257,26 @@ export function createOracleService(getContext, skillService, host = globalThis,
             if (sheet) ctx.chatMetadata[SKILL_SETTINGS_KEY] = sheet;
             // Commit once even if a host save callback fails; a second click must not duplicate groups.
             finishDraft();
-            if (selectRandom) selectRandomGroup(ctx, added.randomGroups[0].id);
+            if (selectRandom) {
+                const groupId = added.randomGroups[0].id;
+                if (destination === 'active') selectRandomGroup(ctx, groupId);
+                else {
+                    if (destination === 'scene') {
+                        if (narrative.scenePath) {
+                            let data;
+                            try { data = latestMvuData(ctx, host); } catch { /* MVU is optional. */ }
+                            refreshNarrativeScene(ctx, narrative, data);
+                        }
+                        narrative.sceneGroupId = groupId;
+                        narrative.sceneGroupRevision = narrative.sceneRevision;
+                    } else narrative.longGroupId = groupId;
+                    narrative.configVersion++;
+                    saveNarrativeConfig(ctx, narrative);
+                }
+            }
             if (sheet) skillService.resetSheet();
             ctx.saveSettingsDebounced();
-            if (sheet) {
+            if (sheet && !(selectRandom && narrative.enabled)) {
                 if (ctx.saveMetadataDebounced) ctx.saveMetadataDebounced();
                 else if (ctx.saveMetadata) void ctx.saveMetadata();
             }

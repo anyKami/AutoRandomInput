@@ -4,7 +4,7 @@ import { ORACLE_FIELDS, ORACLE_SETTINGS_KEY, parseOracleReply, validateOracleDra
 import { previewConfigImport } from './config-transfer.js';
 import { mountOracleFields } from './oracle-forms.js';
 import { mountArcEditor } from './story-arc-editor.js';
-import { foldNarrative } from './narrative.js';
+import { foldNarrative, narrativeConfig } from './narrative.js';
 import { renderMetadataPills, summarizeCommandMetadata } from './narrative-ui.js';
 
 function alignCommandSlots(rule) {
@@ -24,6 +24,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
     const tabs = ['random', 'narrative', 'skills', 'settings'];
     const choices = { 'select-random': true, 'load-skills': true, 'enable-random': false, 'enable-skills': false, 'enable-arc': false };
     const json = $('#ari-oracle-json');
+    const destination = $('#ari-oracle-destination');
     let options, value, shown, owner, ticket = 0, returnTab = 'random', returnFocus, summaries = [];
     const status = (text, error = false) => { $('#ari-oracle-status').textContent = text; $('#ari-oracle-status').dataset.error = String(error); };
     const node = (tag, text, className) => {
@@ -60,9 +61,12 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         const target = $('#ari-oracle-target').value, arc = target === 'arc';
         const hasSkills = target === 'skills' || target === 'both';
         const both = target === 'both';
-        const selectRandom = !both || $('#ari-oracle-select-random').checked;
+        const binding = (target === 'random' || both) && narrativeConfig(getContext()).enabled;
+        const selectRandom = binding ? destination.value !== 'library' : !both || $('#ari-oracle-select-random').checked;
         const loadSkills = !both || $('#ari-oracle-load-skills').checked;
-        $('#ari-oracle-select-random-label').hidden = !both;
+        fields.showTarget(target);
+        $('#ari-oracle-select-random-label').hidden = !both || binding;
+        $('#ari-oracle-destination-label').hidden = !binding;
         $('#ari-oracle-load-skills-label').hidden = !both;
         $('#ari-oracle-enable-random').disabled = !selectRandom;
         $('#ari-oracle-enable-skills').disabled = !loadSkills;
@@ -75,7 +79,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         $('#ari-oracle-apply-note').textContent = arc ? '应用将替换当前聊天的剧作弧线，从第一幕开始。' : [
             both ? '两组都会保存，勾选要用于当前聊天的部分。' : '',
             hasSkills && loadSkills ? '无 MVU 也可载入技能表，历史骰点保留。' : '',
-            target === 'random' ? '保存并应用将选用新的随机指令组。' : '',
+            target === 'random' && !binding ? '保存并应用将选用新的随机指令组。' : '',
         ].filter(Boolean).join(' ');
         $('#ari-oracle-json-section').hidden = !shown;
         const jsonText = shown?.jsonText ?? (value === undefined ? shown?.raw ?? '' : JSON.stringify(value, null, 2));
@@ -91,8 +95,10 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                 $('#ari-oracle-validation').textContent = '校验通过，将保存为：' + [...preview.randomGroups, ...preview.skillGroups].map(g => g.name).join('、');
             }
             $('#ari-oracle-validation').dataset.error = 'false'; ok = true;
-        } catch (error) { $('#ari-oracle-validation').textContent = error.message; $('#ari-oracle-validation').dataset.error = 'true'; }
-        $('#ari-oracle-apply').disabled = !ok || (both && !selectRandom && !loadSkills) || (!getContext().chatId && !getContext().chat?.length);
+        } catch (error) {
+            $('#ari-oracle-validation').textContent = error.message; $('#ari-oracle-validation').dataset.error = 'true';
+        }
+        $('#ari-oracle-apply').disabled = !ok || (!binding && both && !selectRandom && !loadSkills) || (!getContext().chatId && !getContext().chat?.length);
         $('#ari-oracle-save-only').disabled = !ok;
     }
     function renderPreview() {
@@ -102,7 +108,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         let threads;
         const getThreads = () => threads ??= foldNarrative(ctx.chat ?? []).threads;
         function appendBadges(parent, metadata, persistentAllowed = false) {
-            const tags = summarizeCommandMetadata(metadata, { detailed: true, persistentAllowed, getThreads });
+            const tags = summarizeCommandMetadata(metadata, { narrativeEnabled: true, detailed: true, persistentAllowed, getThreads });
             if (!tags.length) return;
             const badges = node('div', undefined, 'ari-meta-badges');
             badges.setAttribute('role', 'group');
@@ -195,18 +201,24 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
     }
     function clearDraft() {
         shown = undefined; value = undefined; summaries = []; editor.replaceChildren(); $('#ari-oracle-raw').textContent = '';
+        $('#ari-oracle-debug').open = false; $('#ari-oracle-json-section').open = false;
         $('#ari-oracle-request').textContent = '';
         $('#ari-oracle-notes').textContent = ''; $('#ari-oracle-validation').textContent = ''; validate();
+    }
+    function openDebug() {
+        $('#ari-oracle-debug').open = true;
+        $('#ari-oracle-json-section').open = true;
     }
     function showDraft(draft) {
         if (!draft) { clearDraft(); return; }
         shown = draft; value = draft.value;
+        if (draft.error || value === undefined) openDebug();
         draft.choices = Object.fromEntries(Object.keys(choices).map(id => [id, $('#ari-oracle-' + id).checked]));
+        draft.randomDestination = destination.value;
         $('#ari-oracle-raw').textContent = draft.raw;
         $('#ari-oracle-request').textContent = draft.messages.map(m => `${m.role}\n${m.content}`).join('\n\n');
         $('#ari-oracle-notes').textContent = draft.notes.join('\n');
         renderPreview();
-        if (draft.error && value === undefined) $('#ari-oracle-json-section').open = true;
     }
     function restore(message = '', keepInput = false) {
         owner = service.currentOwner();
@@ -217,6 +229,8 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
             fields.fill(options);
         }
         for (const [id, initial] of Object.entries(choices)) $('#ari-oracle-' + id).checked = draft?.choices?.[id] ?? initial;
+        destination.value = draft?.randomDestination ?? 'scene';
+        $('#ari-oracle-debug').open = false; $('#ari-oracle-json-section').open = false;
         showDraft(draft);
         status(draft ? '已恢复当前聊天的草稿。' : message);
     }
@@ -224,7 +238,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         if (!shown || !service.valid()) return;
         shown.jsonText = json.value;
         try { value = parseOracleReply(json.value); delete shown.error; }
-        catch (error) { value = undefined; shown.error = error.message; }
+        catch (error) { value = undefined; shown.error = error.message; openDebug(); }
         shown.value = value; renderPreview();
     });
     for (const id of Object.keys(choices)) {
@@ -234,6 +248,10 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
             validate();
         });
     }
+    destination.addEventListener('change', () => {
+        if (shown) shown.randomDestination = destination.value;
+        validate();
+    });
     function close(focus = true) {
         ticket++; service.cancel(); panel.hidden = true; clearDraft();
         $('.ari-tabs').hidden = false; $('#ari-transfer-toggle').disabled = false;
@@ -277,15 +295,22 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
     for (const [id, saveOnly] of [['ari-oracle-apply', false], ['ari-oracle-save-only', true]]) $('#' + id).addEventListener('click', () => {
         try {
             const arc = $('#ari-oracle-target').value === 'arc';
+            const binding = !$('#ari-oracle-destination-label').hidden;
+            const applyRandom = binding || $('#ari-oracle-select-random').checked;
             const result = service.apply(value, arc ? { enableArc: $('#ari-oracle-enable-arc').checked }
-                : { saveOnly, applyRandom: $('#ari-oracle-select-random').checked, loadSkills: $('#ari-oracle-load-skills').checked,
+                : { saveOnly, applyRandom, randomDestination: destination.value, loadSkills: $('#ari-oracle-load-skills').checked,
                     enableRandom: $('#ari-oracle-enable-random').checked, enableSkills: $('#ari-oracle-enable-skills').checked });
             onApply();
             if (arc) status(`已应用到当前聊天：${result.arc.name}。`);
             else {
                 const names = [...result.randomGroups, ...result.skillGroups].map(g => g.name).join('、');
                 const actions = [];
-                if (!saveOnly && result.randomGroups.length && $('#ari-oracle-select-random').checked) actions.push('已选用随机组');
+                if (!saveOnly && result.randomGroups.length && applyRandom) {
+                    if (!binding) actions.push('已选用随机组');
+                    else if (destination.value === 'scene') actions.push('已绑定为当前聊天的场景随机组');
+                    else if (destination.value === 'long') actions.push('已绑定为当前聊天的平时随机组');
+                    else actions.push('已保留当前聊天的原有绑定');
+                }
                 if (!saveOnly && result.skillGroups.length && $('#ari-oracle-load-skills').checked) actions.push('已载入技能表');
                 status(`已保存到组库：${names}。${actions.length ? actions.join('，') + '。' : ''}`);
             }

@@ -79,8 +79,9 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
             if (!groups.length) list.textContent = '尚无已保存的配置组。';
         }
     }
-    function open() {
-        sourceTab = $('#ari-tab-skills').getAttribute('aria-selected') === 'true' ? 'skills' : 'random';
+    function setSource(tab) {
+        sourceTab = tab;
+        $('#ari-export-source').value = tab;
         const ctx = getContext();
         const config = ctx.chatMetadata?.[SKILL_SETTINGS_KEY];
         const canExport = sourceTab === 'random' || !!(ctx.chat.length && config);
@@ -93,7 +94,10 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
         $('#ari-export-current-note').textContent = !canExport ? '请先打开一个聊天，再导出当前技能配置。'
             : sourceTab === 'skills' ? '导出当前聊天正在编辑的技能表，包含尚未保存到组的修改；不会更新组库。'
                 : source.config.enabled ? '导出当前聊天绑定的平时组、有效场景组、自动专用组和当前幕专属组，重复的组只导出一次。'
-                    : '导出当前随机指令组，包含隐藏命令、范围表和每套骰子的开关。';
+                    : '导出当前随机指令组，包含超出当前骰面的备用条目、范围表和每套骰子的开关。';
+    }
+    function open() {
+        setSource($('#ari-tab-skills').getAttribute('aria-selected') === 'true' ? 'skills' : 'random');
         resetImport(); renderLibrary(); status();
         $('.ari-tabs').hidden = true;
         $('#ari-random-panel').hidden = true;
@@ -120,6 +124,7 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
         catch (error) { status(error.message, true); }
     };
 
+    $('#ari-export-source').addEventListener('change', event => setSource(event.target.value));
     $('#ari-transfer-toggle').addEventListener('click', () => panel.hidden ? open() : close());
     $('#ari-transfer-back').addEventListener('click', () => close());
     dialog.addEventListener('close', () => close(false));

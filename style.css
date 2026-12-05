@@ -8,6 +8,8 @@ body:has(#ari-workbench[open]) { overflow: hidden; }
     width: 100%; min-width: 0; padding: 10px; color: var(--ari-text); background: var(--ari-panel); border: 1px solid var(--ari-border); border-radius: 8px; font: inherit;
 }
 #ari-workbench .ari-oracle-field textarea { resize: vertical; }
+#ari-workbench .ari-oracle-field[data-disabled="true"] { color: var(--ari-muted); }
+#ari-workbench #ari-export-source { max-width: 100%; }
 #ari-workbench .ari-oracle-field input[type="checkbox"] { width: 22px; height: 22px; }
 #ari-workbench .ari-oracle-range { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 2fr) auto; align-items: end; gap: 10px; }
 #ari-workbench .ari-oracle-range button { margin-bottom: 10px; }
@@ -384,6 +386,10 @@ body:has(#ari-workbench[open]) { overflow: hidden; }
     border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); margin-inline-end: 2px;
 }
 #ari-workbench :is(.ari-command-card, .ari-range-row) details[open] > summary::before { transform: rotate(135deg); }
+#ari-workbench .ari-meta-help { display: block; color: var(--ari-muted); font-size: 12px; font-weight: normal; line-height: 1.45; }
+#ari-workbench .ari-meta-choice-copy { min-width: 0; }
+#ari-workbench details.ari-meta-advanced { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--ari-border); }
+#ari-workbench .ari-meta-advanced > summary { flex-wrap: wrap; }
 #ari-workbench .ari-meta-title { font-weight: 600; }
 #ari-workbench .ari-meta-summary, #ari-workbench .ari-meta-badges {
     display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%;
@@ -408,6 +414,13 @@ body:has(#ari-workbench[open]) { overflow: hidden; }
 #ari-workbench .ari-oracle-range:has(> .ari-meta-badges) > :is(.ari-oracle-field, button) { margin-bottom: 0; }
 #ari-workbench .ari-oracle-range > .ari-meta-badges { grid-column: 1 / -1; }
 #ari-workbench #ari-oracle-preview legend .ari-meta-pill { margin-inline-start: 6px; vertical-align: middle; }
+#ari-workbench .ari-skill-settings { min-width: 0; padding: 10px 12px; margin: 14px 0; border: 1px solid var(--ari-border); border-radius: 10px; }
+#ari-workbench .ari-skill-settings legend { color: var(--ari-text); font-weight: 600; }
+#ari-workbench .ari-skill-settings .ari-skill-options { margin: 8px 0; gap: 10px; }
+#ari-workbench .ari-skill-settings select:disabled { opacity: .55; }
+#ari-workbench .ari-skill-budget { margin: 10px 0; padding: 6px 10px; border: 1px solid var(--ari-border); border-radius: 8px; }
+#ari-workbench .ari-skill-budget summary { cursor: pointer; color: var(--ari-text); }
+#ari-workbench #ari-skill-switch-confirm .ari-group-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 #ari-workbench .ari-skill-help-details { margin: 8px 0; color: var(--ari-muted); }
 #ari-workbench .ari-skill-help-details summary, #ari-workbench #ari-skills-panel .ari-group-section > summary {
     padding: 6px 0; line-height: 1.55; cursor: pointer; overflow-wrap: anywhere;

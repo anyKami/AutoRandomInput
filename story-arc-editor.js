@@ -10,6 +10,25 @@ const topicStates = {
     reduce: { label: '压低', prefix: '✕ ', next: 'neutral', key: 'reduceTopics' },
 };
 
+export function topicChip(topic, name, initial, labels, changed) {
+    const chip = element('button');
+    chip.type = 'button';
+    chip.className = 'ari-topic-chip';
+    chip.dataset.topic = topic;
+    function show(state) {
+        chip.dataset.state = state;
+        chip.textContent = topicStates[state].prefix + name;
+        chip.setAttribute('aria-label', name + '主题：' + (labels[state] ?? topicStates[state].label) + '，点击切换');
+    }
+    show(typeof initial === 'string' && Object.hasOwn(topicStates, initial) ? initial : 'neutral');
+    chip.addEventListener('click', () => {
+        const next = topicStates[chip.dataset.state].next;
+        show(next);
+        changed(next);
+    });
+    return chip;
+}
+
 function mountBeatTopics(box, beat, number, onChange) {
     const section = element('div');
     section.className = 'ari-arc-topics';
@@ -24,29 +43,16 @@ function mountBeatTopics(box, beat, number, onChange) {
     box.append(section);
 
     for (const [topic, name] of Object.entries(topics)) {
-        const chip = element('button');
-        chip.type = 'button';
-        chip.className = 'ari-topic-chip';
-        chip.dataset.topic = topic;
-        function show(state) {
-            chip.dataset.state = state;
-            chip.textContent = topicStates[state].prefix + name;
-            chip.setAttribute('aria-label', name + '主题：' + topicStates[state].label + '，点击切换');
-        }
         let initial = 'neutral';
         if (Array.isArray(beat.preferTopics) && beat.preferTopics.includes(topic)) initial = 'prefer';
         else if (Array.isArray(beat.reduceTopics) && beat.reduceTopics.includes(topic)) initial = 'reduce';
-        show(initial);
-        chip.addEventListener('click', () => {
-            const next = topicStates[chip.dataset.state].next;
+        chips.append(topicChip(topic, name, initial, {}, next => {
             for (const key of ['preferTopics', 'reduceTopics']) {
                 beat[key] = Array.isArray(beat[key]) ? beat[key].filter(item => item !== topic) : [];
             }
             if (topicStates[next].key) beat[topicStates[next].key].push(topic);
-            show(next);
             onChange();
-        });
-        chips.append(chip);
+        }));
     }
 }
 

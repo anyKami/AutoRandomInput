@@ -5,6 +5,8 @@ import { normalizeSettings, SETTINGS_KEY } from '../core.js';
 import { NARRATIVE_KEY } from '../narrative.js';
 import { SKILL_SETTINGS_KEY } from '../skills.js';
 import { createOracleService } from '../oracle-service.js';
+import { mountOracleSettings } from '../oracle-forms.js';
+import { ORACLE_SETTINGS_KEY } from '../oracle-config.js';
 import { mountOracleUI } from '../oracle-ui.js';
 import { installOracleFixture } from './oracle-preview.js';
 
@@ -42,8 +44,36 @@ function setup(t) {
     installOracleFixture(ctx);
     const skills = { resetSheet() {}, view: () => ({ ready: false }) };
     const ui = mountOracleUI(dialog, () => ctx, createOracleService(() => ctx, skills), skills, () => {});
-    return {ctx, $, handlers, ui, nodes};
+    return {ctx, $, handlers, ui, nodes, dialog};
 }
+test('advanced default fields follow source and budget controls and preserve disabled values', t => {
+    const { $, ctx, dialog } = setup(t);
+    ctx.extensionSettings[ORACLE_SETTINGS_KEY] = { pointLimit: 78, transcriptCount: 5, worldInfoLimit: 6500 };
+    mountOracleSettings(dialog, () => ctx, { capabilities: () => ({ ready: true }) });
+    const basic = $('oracle-basic-fields'), advanced = $('oracle-advanced-fields');
+    const get = (section, key) => section.find(node => node.dataset.field === key);
+    for (const key of ['transcriptCount', 'transcriptLimit', 'worldInfoLimit', 'cardLimit', 'maxTokens', 'timeoutSeconds']) assert.ok(get(advanced, key), key);
+    const change = key => {
+        get(basic, key).dispatchEvent(new Event('change'));
+        $('oracle-settings').dispatchEvent(new Event('change'));
+    };
+    get(basic, 'includeTranscript').checked = false; change('includeTranscript');
+    assert.equal(get(advanced, 'transcriptCount').disabled, true);
+    assert.equal(get(advanced, 'transcriptLimit').disabled, true);
+    get(basic, 'worldInfo').value = 'off'; change('worldInfo');
+    assert.equal(get(advanced, 'worldInfoLimit').disabled, true);
+    assert.equal(get(basic, 'pointLimit').disabled, true);
+    get(basic, 'budgetMode').value = 'custom'; change('budgetMode');
+    assert.equal(get(basic, 'pointLimit').disabled, false);
+    assert.equal(get(basic, 'pointLimit').value, '78');
+    get(basic, 'includeTranscript').checked = true; change('includeTranscript');
+    assert.equal(get(advanced, 'transcriptLimit').disabled, false);
+    assert.equal(ctx.extensionSettings[ORACLE_SETTINGS_KEY].transcriptCount, 5);
+    assert.equal(ctx.extensionSettings[ORACLE_SETTINGS_KEY].worldInfoLimit, 6500);
+    get(basic, 'worldInfo').value = 'char'; change('worldInfo');
+    assert.equal(get(advanced, 'worldInfoLimit').disabled, false);
+});
+
 for (const enable of [false, true]) test(`arc preview edits, validates, and applies to the current chat (enable: ${enable})`, async t => {
     const {ctx, $, handlers, ui} = setup(t);
     $('tab-narrative').setAttribute('aria-selected', 'true');
@@ -200,22 +230,66 @@ test('random draft JSON refreshes deck, face and range badges and keeps malforme
         return node.children.map(pill => [pill.attrs['data-kind'], pill.textContent]);
     };
     redraw();
-    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '线索'], ['once', '一次性'], ['persistent', '常驻'], ['condition', '技能：潜行·大失败']]);
+    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '线索'], ['once', '一次性'], ['persistent', '每轮必发'], ['condition', '技能：潜行·大失败']]);
     assert.notEqual(afterFace(box(2), 1).className, 'ari-meta-badges');
     assert.deepEqual(pills(afterFace(box(2), 2)), [['topic', '日常']]);
     assert.equal(box(3).children[0].children[0].textContent, '牌库模式');
     const range = () => box(3).find(node => node.className === 'ari-oracle-range');
-    assert.deepEqual(pills(range().children.at(-1)), [['effect', '氛围描写'], ['condition', 'MVU：警戒度']]);
+    assert.deepEqual(pills(range().children.at(-1)), [['effect', '渲染氛围'], ['condition', 'MVU：警戒度']]);
     metadata.topic = 'callback';
     metadata.conditions = [null, 'invalid', { type: 'skill', outcome: { toString: null } }];
     group.rules[1].commandMetadata = 'unfinished';
     group.rules[2].drawMode = 'random';
     group.rules[2].ranges[0].metadata = { topic: { toString: null }, conditions: { type: 'thread' } };
     redraw();
-    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '旧事回访'], ['once', '一次性'], ['persistent', '常驻'], ['condition', '技能条件']]);
+    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '旧事回访'], ['once', '一次性'], ['persistent', '每轮必发'], ['condition', '技能条件']]);
     assert.notEqual(afterFace(box(2), 2).className, 'ari-meta-badges');
     assert.equal(range().find(node => node.className === 'ari-meta-badges'), undefined);
     assert.equal(box(3).children[0].children.length, 0);
+});
+
+test('generation suggestions are scoped by type, and enhanced random groups default to binding the current scene', async t => {
+    const { $, ctx } = setup(t);
+    ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, sceneRevision: 'here' };
+    $('generate-random').click();
+    for (const [target, random, skills] of [['random', true, false], ['skills', false, true], ['both', true, true], ['arc', false, false], ['random', true, false]]) {
+        $('oracle-target').value = target; $('oracle-target').dispatchEvent(new Event('change'));
+        const visible = $('oracle-constraints').children.filter(label => !label.hidden).map(label => label.children[1].dataset.field);
+        assert.deepEqual(visible, [...(random ? ['randomDice', 'ruleCount'] : []), ...(skills ? ['skillDice', 'skillCount', 'budgetMode', 'pointLimit', 'skillMode', 'maxChecks'] : [])]);
+        assert.equal($('oracle-constraint-section').hidden, target === 'arc');
+        assert.equal($('oracle-destination-label').hidden, !random);
+    }
+    assert.equal($('oracle-destination').value, 'scene');
+    $('oracle-generate').click(); await new Promise(setImmediate);
+    assert.equal($('oracle-debug').open, false);
+    const json = $('oracle-json');
+    const valid = json.value;
+    json.value = '{}'; json.dispatchEvent(new Event('input'));
+    assert.equal($('oracle-apply').disabled, true);
+    assert.equal($('oracle-debug').open, false);
+    json.value = '{'; json.dispatchEvent(new Event('input'));
+    assert.equal($('oracle-debug').open, true);
+    assert.equal($('oracle-json-section').open, true);
+    json.value = valid; json.dispatchEvent(new Event('input'));
+    $('oracle-apply').click();
+    assert.equal(ctx.chatMetadata[NARRATIVE_KEY].sceneGroupRevision, 'here');
+    assert.match($('oracle-status').textContent, /绑定为当前聊天的场景随机组/);
+});
+
+test('an incomplete visual skill row stays in the form, but a structurally invalid oracle reply opens JSON', async t => {
+    const { $, nodes } = setup(t);
+    $('generate-skills').click();
+    $('oracle-generate').click(); await new Promise(setImmediate);
+    $('oracle-preview').find(node => node.textContent === '＋ 添加技能').click();
+    assert.equal($('oracle-apply').disabled, true);
+    assert.equal($('oracle-debug').open, false);
+    assert.equal($('oracle-json-section').open, false);
+    $('oracle-back').click(); $('generate-random').click();
+    nodes.get('#oracle-test-mode').value = 'overlap';
+    $('oracle-generate').click(); await new Promise(setImmediate);
+    assert.equal($('oracle-apply').disabled, true);
+    assert.equal($('oracle-debug').open, true);
+    assert.equal($('oracle-json-section').open, true);
 });
 
 test('repair an unparseable reply in place, preserving half-typed JSON and allowing removal from a long arc', async t => {
@@ -225,6 +299,8 @@ test('repair an unparseable reply in place, preserving half-typed JSON and allow
     await new Promise(setImmediate);
     const json = $('oracle-json');
     assert.equal(json.value, '{invalid JSON');
+    assert.equal($('oracle-debug').open, true);
+    assert.equal($('oracle-json-section').open, true);
     json.value = '{'; json.dispatchEvent(new Event('input'));
     ctx.chatId = 'other'; handlers.chat(); ctx.chatId = 'test'; handlers.chat();
     assert.equal(json.value, '{'); assert.equal($('oracle-apply').disabled, true);

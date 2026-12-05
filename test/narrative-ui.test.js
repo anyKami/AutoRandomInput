@@ -54,7 +54,7 @@ test('editing an MVU comparison saves the current path and typed value without b
     assert.ok(value.validationMessage);
 });
 
-function metadataFixture(t, metadata, threads, persistentAllowed = false) {
+function metadataFixture(t, metadata, threads, persistentAllowed = false, narrativeEnabled = true) {
     class Element extends EventTarget {
         constructor(tag) { super(); this.tag = tag; this.children = []; this.attrs = {}; }
         append(...children) { this.children.push(...children); }
@@ -68,7 +68,7 @@ function metadataFixture(t, metadata, threads, persistentAllowed = false) {
     let root, saved = structuredClone(metadata);
     const reopen = () => {
         root = new Element('div');
-        mountMetadataEditor(root, () => saved, value => { saved = value; }, { getThreads: () => threads, persistentAllowed });
+        mountMetadataEditor(root, () => saved, value => { saved = value; }, { getThreads: () => threads, persistentAllowed, narrativeEnabled });
     };
     const find = (node, matches) => {
         if (matches(node)) return node;
@@ -81,6 +81,51 @@ function metadataFixture(t, metadata, threads, persistentAllowed = false) {
         edit(label, value) { const input = field(label); assert.ok(input, label); input.value = value; input.dispatchEvent(new Event('change')); },
     };
 }
+
+test('ordinary mode exposes once and conditions while preserving hidden narrative metadata', t => {
+    const h = metadataFixture(t, { effect: 'detail', topic: 'clue', persistent: true, threadId: 'foreign',
+        conditions: [{ type: 'label', value: '雨夜' }] }, [], true, false);
+    for (const name of ['指令类型', '内容分类', '每轮必发，不占剧情名额', '仅在某条故事线进行中生效']) assert.equal(h.field(name), undefined);
+    assert.equal(h.find(node => node.className === 'ari-meta-advanced'), undefined);
+    assert.ok(h.find(node => node.textContent === '触发条件（全部满足才触发）'));
+    const once = h.field('本聊天只触发一次'); once.checked = true; once.dispatchEvent(new Event('change'));
+    assert.equal(h.field('条件 1 场景标签').value, '雨夜');
+    h.find(node => node.textContent === '删除条件').dispatchEvent(new Event('click'));
+    assert.deepEqual(h.saved(), { effect: 'detail', topic: 'clue', persistent: true, threadId: 'foreign', once: true, conditions: [] });
+    h.find(node => node.textContent === '＋ 添加条件').dispatchEvent(new Event('click'));
+    assert.ok(!h.field('条件 1 类型').children.some(option => option.value === 'label'));
+    assert.equal(h.field('条件 1 类型').value, 'skill');
+});
+
+test('ordinary summaries filter inactive conditions before counting pills', t => {
+    const h = metadataFixture(t, { once: true, effect: 'detail', topic: 'clue', persistent: true, needsBinding: true,
+        conditions: [{ type: 'stat', path: 'stat_data.x', op: 'eq', value: 1 }, { type: 'label', value: '雨' },
+            { type: 'thread', threadId: 'old', status: 'active' }, { type: 'skill', outcome: 'critical_failure' }] }, [], true, false);
+    const pills = () => h.field('指令设置摘要').children.map(pill => pill.textContent);
+    assert.deepEqual(pills(), ['一次性', '技能：大失败']);
+    const once = h.field('本聊天只触发一次');
+    once.checked = false; once.dispatchEvent(new Event('change'));
+    assert.deepEqual(pills(), ['技能：大失败']);
+});
+
+test('narrative mode nests scheduling in advanced settings and shows story links only when relevant', t => {
+    const h = metadataFixture(t, {}, [], false, true);
+    const advanced = h.find(node => node.className === 'ari-meta-advanced');
+    assert.ok(advanced);
+    assert.equal(!!advanced.open, false);
+    assert.equal(h.field('仅在某条故事线进行中生效'), undefined);
+    assert.equal(h.field('每轮必发，不占剧情名额'), undefined);
+    assert.deepEqual(h.field('指令类型').children.map(option => option.text), ['推进大事', '渲染氛围']);
+    assert.ok(h.field('内容分类'));
+    const rebind = metadataFixture(t, { needsBinding: true }, []);
+    assert.equal(rebind.find(node => node.className === 'ari-meta-advanced').open, true);
+    assert.equal(rebind.warning().hidden, false);
+    const old = metadataFixture(t, { threadId: 'old-chat' }, []);
+    const oldField = old.field('仅在某条故事线进行中生效');
+    assert.equal(oldField.value, 'old-chat');
+    old.edit('仅在某条故事线进行中生效', '');
+    assert.equal(old.find(node => node.children?.includes(oldField)).hidden, true);
+});
 
 test('summaries ignore malformed draft fields and safely describe detailed conditions', () => {
     for (const raw of [null, undefined, [], 10, 'bad', {}, { topic: 'constructor', once: 'yes', persistent: true, conditions: {} }]) {
@@ -104,31 +149,30 @@ test('the collapsed editor updates metadata pills in place and retains its indep
     assert.equal(badge.textContent, '已触发');
     assert.equal(badge.hidden, true);
     badge.hidden = false;
-    h.edit('效果', 'detail');
-    h.edit('主题', 'conflict');
-    for (const label of [' 一次性事件（本聊天触发后不再重复）', ' 显式常驻（不占预算）']) {
-        const checkbox = h.find(node => node.children?.includes(label)).children[0];
+    h.edit('指令类型', 'detail');
+    h.edit('内容分类', 'conflict');
+    for (const label of ['本聊天只触发一次', '每轮必发，不占剧情名额']) {
+        const checkbox = h.field(label);
         checkbox.checked = true;
         checkbox.dispatchEvent(new Event('change'));
     }
-    h.edit('剧情线', 'here');
+    h.edit('仅在某条故事线进行中生效', 'here');
     const add = h.find(node => node.textContent === '＋ 添加条件');
     add.dispatchEvent(new Event('click'));
     h.edit('条件 1 类型', 'skill');
     add.dispatchEvent(new Event('click'));
-    h.edit('条件 2 类型', 'label');
-    const field = h.field('条件 2 场景标签');
-    field.value = '雨夜'; field.dispatchEvent(new Event('input'));
+    h.edit('条件 2 类型', 'thread');
+    h.edit('条件 2 剧情线', 'here');
     add.dispatchEvent(new Event('click'));
-    assert.deepEqual(pills(), [['effect', '氛围描写'], ['topic', '冲突'], ['once', '一次性'], ['persistent', '常驻'],
-        ['thread', '剧情线：第一二三四五六七八…'], ['condition', '技能：大失败'], ['condition', '标签：雨夜'], ['condition', '+1 条条件']]);
+    assert.deepEqual(pills(), [['effect', '渲染氛围'], ['topic', '冲突'], ['once', '一次性'], ['persistent', '每轮必发'],
+        ['thread', '剧情线：第一二三四五六七八…'], ['condition', '技能：大失败'], ['condition', '剧情线条件'], ['condition', '+1 条条件']]);
     h.find(node => node.textContent === '删除条件').dispatchEvent(new Event('click'));
-    assert.deepEqual(pills().slice(-2), [['condition', '标签：雨夜'], ['condition', 'MVU条件']]);
+    assert.deepEqual(pills().slice(-2), [['condition', '剧情线条件'], ['condition', 'MVU条件']]);
     h.edit('条件 2 类型', 'thread');
     assert.ok(pills().some(([kind, text]) => kind === 'warn' && text === '需重新绑定'));
     assert.equal(pills().at(-1)[1], '剧情线条件');
     h.edit('条件 2 剧情线', 'here');
-    h.edit('剧情线', 'foreign');
+    h.edit('仅在某条故事线进行中生效', 'foreign');
     assert.ok(pills().some(([kind, text]) => kind === 'warn' && text === '跨聊天剧情线'));
     assert.equal(h.find(node => node.className === 'ari-once-badge'), badge);
     assert.equal(badge.hidden, false);
@@ -136,18 +180,18 @@ test('the collapsed editor updates metadata pills in place and retains its indep
 
 for (const replacement of ['', 'local']) test(`a shared thread link stays visible until replaced by ${replacement || 'no association'}`, t => {
     const h = metadataFixture(t, { threadId: 'foreign' }, [{ id: 'local', title: '本地故事线' }]);
-    const association = h.field('剧情线');
+    const association = h.field('仅在某条故事线进行中生效');
     assert.equal(association.value, 'foreign');
     const foreign = association.children.find(option => option.value === 'foreign');
     assert.equal(foreign.text, '其他聊天的剧情线（当前不可用）');
     assert.equal(foreign.disabled, true);
-    h.edit('主题', 'clue');
+    h.edit('内容分类', 'clue');
     assert.equal(h.saved().threadId, 'foreign');
-    h.edit('剧情线', replacement);
+    h.edit('仅在某条故事线进行中生效', replacement);
     h.reopen();
     assert.equal(h.saved().threadId, replacement || undefined);
-    assert.equal(h.field('剧情线').value, replacement);
-    assert.ok(!h.field('剧情线').children.some(option => option.value === 'foreign'));
+    assert.equal(h.field('仅在某条故事线进行中生效').value, replacement);
+    assert.ok(!h.field('仅在某条故事线进行中生效').children.some(option => option.value === 'foreign'));
 });
 
 test('a missing thread condition stays selected until the user chooses a local thread', t => {
@@ -159,7 +203,7 @@ test('a missing thread condition stays selected until the user chooses a local t
     assert.equal(placeholder.text, '其他聊天的剧情线（当前不可用）');
     assert.equal(placeholder.disabled, true);
     assert.equal(select.value, placeholder.value);
-    h.edit('主题', 'clue');
+    h.edit('内容分类', 'clue');
     assert.equal(h.saved().conditions[0].threadId, 'foreign');
     h.edit('条件 1 剧情线', 'local');
     h.reopen();
@@ -191,8 +235,8 @@ for (const status of ['paused', 'completed']) for (const topFirst of [true, fals
         const imported = importConfigBundle(parseConfigFile(serializeConfigFile([source])), settings, { groups: [] }).randomGroups[0];
         const threads = [{ id: 'current-thread', title: '当前剧情线', status, cause: '起因', question: '问题', facts: [] }];
         const h = metadataFixture(t, imported.rules[0].commandMetadata[0], threads);
-        assert.notEqual(h.field('剧情线').value, '', 'Unresolved imports must not look already unlinked.');
-        const chooseAssociation = () => h.edit('剧情线', '');
+        assert.notEqual(h.field('仅在某条故事线进行中生效').value, '', 'Unresolved imports must not look already unlinked.');
+        const chooseAssociation = () => h.edit('仅在某条故事线进行中生效', '');
         const chooseCondition = () => h.edit('条件 1 剧情线', 'current-thread');
         (topFirst ? chooseAssociation : chooseCondition)();
         assert.equal(h.saved().needsBinding, true);
@@ -211,7 +255,7 @@ for (const status of ['paused', 'completed']) for (const topFirst of [true, fals
 test('top-level rebinding preserves independent condition targets and subsequent edits', t => {
     const threads = [{ id: 'active', title: '正在推进', status: 'active' }, { id: 'other', title: '另一条线', status: 'completed' }];
     const h = metadataFixture(t, { needsBinding: true, conditions: [{ type: 'thread', status: 'active' }] }, threads);
-    h.edit('剧情线', 'active');
+    h.edit('仅在某条故事线进行中生效', 'active');
     h.edit('条件 1 剧情线', 'other');
     h.edit('条件 1 剧情线状态', 'completed');
     assert.equal(h.saved().threadId, 'active');
@@ -223,14 +267,14 @@ test('top-level rebinding preserves independent condition targets and subsequent
 test('reopening incomplete rebinding requires an explicit association choice and never autofills conditions', t => {
     const threads = [{ id: 'active', title: '正在推进', status: 'active' }];
     const h = metadataFixture(t, { needsBinding: true, conditions: [{ type: 'thread', status: 'active' }] }, threads);
-    h.edit('剧情线', 'active');
+    h.edit('仅在某条故事线进行中生效', 'active');
     assert.equal(h.saved().conditions[0].threadId, undefined);
     assert.equal(h.saved().needsBinding, true);
     h.reopen();
-    assert.notEqual(h.field('剧情线').value, 'active');
+    assert.notEqual(h.field('仅在某条故事线进行中生效').value, 'active');
     h.edit('条件 1 剧情线', 'active');
     assert.equal(h.saved().needsBinding, true);
-    h.edit('剧情线', 'active');
+    h.edit('仅在某条故事线进行中生效', 'active');
     assert.equal(h.saved().needsBinding, undefined);
 });
 
@@ -441,10 +485,14 @@ test('settings allow shared or distinct groups and limits without editing the li
     assert.equal(h.cfg().sceneGroupId, 'B');
     assert.ok(h.panel.all(node => node.textContent === '当前选择：完整场景配置组名称·隔离验证').length);
     assert.equal(h.cfg().sceneGroupRevision, h.cfg().sceneRevision);
-    h.action('停用当前场景指令');
-    assert.equal(h.cfg().sceneGroupId,'B');
-    assert.notEqual(h.cfg().sceneGroupRevision,h.cfg().sceneRevision);
-    h.action('重新启用本场景指令');
+    assert.equal(h.button('停用当前场景指令'), undefined);
+    assert.equal(h.button('继续沿用旧场景指令'), undefined);
+    h.set('当前场景追加的随机指令（可选）', '');
+    assert.equal(h.cfg().sceneGroupId, null);
+    h.set('当前场景追加的随机指令（可选）', 'B');
+    h.setConfig({ ...h.cfg(), sceneRevision: 'next-scene' });
+    assert.ok(h.panel.all(node => node.textContent?.includes('当前场景已切换，旧场景指令已自动暂停')).length);
+    h.action('继续沿用旧场景指令');
     assert.equal(h.cfg().sceneGroupId,'B');
     assert.equal(h.cfg().sceneGroupRevision,h.cfg().sceneRevision);
     assert.equal(h.panel.all(node => node.dataset?.storyDetails === 'group:longGroupId')[0].all(node => node.textContent === '蓝签 A').length,1);
@@ -455,7 +503,7 @@ test('settings allow shared or distinct groups and limits without editing the li
         assert.equal(h.cfg().eventBudget,Number(value));
         assert.equal(h.cfg().detailBudget,Number(value));
     }
-    h.set('关系','prefer');
+    h.action('关系');
     h.action('前往自动生成设置');
     assert.equal(h.opened(),1);
     h.action('返回剧情');
@@ -536,7 +584,7 @@ test('the last-turn display uses only current valid reports, keeps candidate IDs
     assert.ok(lines().some(line => line.includes('已收到 2 条有效 AI 回报')));
     assert.ok(lines().some(line => line.includes('追查蓝签')));
     assert.equal(lines().find(line => line.includes('回访 ·')).match(/AI 报告采用/g).length,1);
-    assert.ok(lines().some(line => line.includes('纸张 ·') && line.includes('未确认')));
+    assert.ok(lines().some(line => line.includes('纸张 ·') && line.includes('等待 AI 下一轮回复确认')));
     assert.ok(!lines().some(line => /candidate|adopted/.test(line)));
     h.chat[2].swipe_id = 1;
     h.api.refresh();
@@ -545,7 +593,7 @@ test('the last-turn display uses only current valid reports, keeps candidate IDs
     h.chat.unshift({mes:'不同分支的前序回复'});
     h.api.refresh();
     assert.equal(visibleTurnReports(h.chat,1).length,0);
-    assert.ok(lines().some(line => line.includes('未确认采用情况')));
+    assert.ok(lines().some(line => line.includes('等待 AI 下一轮回复确认')));
 });
 
 test('same group speaker changes preserve in-progress correction and current view', t => {
@@ -649,6 +697,55 @@ for (const label of ['版式', 'Markdown 预览']) test(`chronicle defers backgr
     assert.doesNotMatch(h.field('Markdown 预览').value, /蓝签/);
 });
 
+test('generation preference chips cycle without losing focus or rewriting historical labels', t => {
+    const h = panelFixture(t);
+    h.setConfig({ labels: ['旧港'], topicPreferences: { clue: 'reduce', obstacle: 'unknown' } });
+    h.action('剧情设置');
+    assert.equal(h.field('人工场景标签'), undefined);
+    const chips = h.field('生成新指令的主题偏好');
+    const container = h.panel.all(node => node.children?.includes(chips))[0];
+    const heading = container.children[container.children.indexOf(chips) - 1];
+    assert.deepEqual(heading.children.map(child => child.textContent), ['主题偏好', '点击切换：平常 → ✦ 多一些 → ✕ 少一些']);
+    assert.equal(chips.children.length, 8);
+    assert.equal(chips.children.find(node => node.dataset.topic === 'obstacle').dataset.state, 'neutral');
+    const chip = chips.children.find(node => node.dataset.topic === 'conflict');
+    assert.equal(chip.dataset.state, 'neutral');
+    chip.focus();
+    for (const [state, label] of [['prefer','多一些'], ['reduce','少一些'], ['neutral','平常']]) {
+        chip.dispatchEvent(new Event('click'));
+        assert.equal(chip.dataset.state, state);
+        assert.equal(chip.attrs['aria-label'], '冲突主题：' + label + '，点击切换');
+        assert.equal(h.field('生成新指令的主题偏好'), chips);
+        assert.equal(h.document.activeElement, chip);
+        assert.ok(h.panel.contains(chip));
+        assert.equal(h.cfg().topicPreferences.conflict, state === 'neutral' ? undefined : state);
+        assert.equal(h.cfg().topicPreferences.clue, 'reduce');
+        assert.deepEqual(h.cfg().labels, ['旧港']);
+    }
+});
+
+test('empty tracking collapses when unavailable and archived stories remain accessible', t => {
+    let ready = false;
+    const h = panelFixture(t, { mvuState: () => ({ready}) });
+    const line = text => h.panel.all(node => node.textContent?.includes(text)).length > 0;
+    const tracking = '记录故事后续（需角色卡支持 MVU）';
+    h.setConfig({ enabled: true, threadsEnabled: false });
+    h.action('结束');
+    assert.ok(line('暂停或已结束'));
+    h.chat.length = 0;
+    h.api.refresh();
+    assert.ok(line('故事后续追踪未开启或当前角色卡未启用 MVU'));
+    assert.ok(!line('活跃故事（'));
+    h.action('剧情设置');
+    const toggle = h.field(tracking);
+    toggle.checked = true; toggle.dispatchEvent(new Event('change'));
+    h.action('返回剧情');
+    assert.equal(h.field(tracking).checked, true);
+    assert.ok(!line('活跃故事（'));
+    ready = true; h.api.refresh();
+    assert.ok(line('暂无活跃故事。'));
+});
+
 test('scene preview keeps a newly bound group active until a known location actually changes', t => {
     let location = '港口';
     const h = panelFixture(t, { mvuState: () => ({ ready: true, data: { stat_data: { location } } }) });
@@ -657,7 +754,7 @@ test('scene preview keeps a newly bound group active until a known location actu
     const text = value => h.panel.all(node => node.textContent === value).length > 0;
     assert.ok(text('场景：当前场景有效'));
     h.action('剧情设置');
-    assert.equal(h.button('重新启用本场景指令'), undefined);
+    assert.equal(h.button('继续沿用旧场景指令'), undefined);
     h.action('返回剧情');
     location = '山谷';
     h.setConfig({ ...cfg, sceneValue:'港口' });

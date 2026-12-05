@@ -33,23 +33,25 @@ function summarizeCondition(condition, detailed) {
     }
 }
 
-export function summarizeCommandMetadata(rawMeta, { persistentAllowed = false, getThreads = () => [], detailed = false } = {}) {
+export function summarizeCommandMetadata(rawMeta, { narrativeEnabled = true, persistentAllowed = false, getThreads = () => [], detailed = false } = {}) {
     if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) return [];
     const tags = [];
     const add = (kind, text) => tags.push({ text, kind });
-    if (rawMeta.effect === 'detail') add('effect', '氛围描写');
-    if (typeof rawMeta.topic === 'string' && rawMeta.topic !== 'general' && Object.hasOwn(TOPIC_LABELS, rawMeta.topic)) add('topic', TOPIC_LABELS[rawMeta.topic]);
+    if (narrativeEnabled && rawMeta.effect === 'detail') add('effect', '渲染氛围');
+    if (narrativeEnabled && typeof rawMeta.topic === 'string' && rawMeta.topic !== 'general' && Object.hasOwn(TOPIC_LABELS, rawMeta.topic)) add('topic', TOPIC_LABELS[rawMeta.topic]);
     if (rawMeta.once === true) add('once', '一次性');
-    if (persistentAllowed && rawMeta.persistent === true) add('persistent', '常驻');
-    if (rawMeta.needsBinding === true) add('warn', '需重新绑定');
-    else if (typeof rawMeta.threadId === 'string' && rawMeta.threadId.trim()) {
+    if (narrativeEnabled && persistentAllowed && rawMeta.persistent === true) add('persistent', '每轮必发');
+    if (narrativeEnabled && rawMeta.needsBinding === true) add('warn', '需重新绑定');
+    else if (narrativeEnabled && typeof rawMeta.threadId === 'string' && rawMeta.threadId.trim()) {
         const threads = getThreads();
         const thread = Array.isArray(threads) && threads.find(item => item?.id === rawMeta.threadId);
         if (thread) add('thread', '剧情线：' + (shortText(thread.title, 10) || '未命名'));
         else add('warn', '跨聊天剧情线');
     }
     if (Array.isArray(rawMeta.conditions)) {
-        const conditions = rawMeta.conditions.map(condition => summarizeCondition(condition, detailed)).filter(Boolean);
+        const conditions = rawMeta.conditions
+            .filter(condition => narrativeEnabled || condition?.type === 'skill')
+            .map(condition => summarizeCondition(condition, detailed)).filter(Boolean);
         for (const text of conditions.slice(0, 2)) add('condition', text);
         if (conditions.length > 2) add('condition', '+' + (conditions.length - 2) + ' 条条件');
     }
@@ -66,7 +68,7 @@ export function renderMetadataPills(container, tags) {
     }));
 }
 
-export function mountMetadataEditor(container, getMeta, setMeta, { persistentAllowed = false, getThreads = () => [] } = {}) {
+export function mountMetadataEditor(container, getMeta, setMeta, { narrativeEnabled = false, persistentAllowed = false, getThreads = () => [] } = {}) {
     const details = document.createElement('details');
     const summary = document.createElement('summary'); details.append(summary);
     const title = document.createElement('span'); title.className = 'ari-meta-title'; title.textContent = '指令设置';
@@ -75,20 +77,30 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
     summary.append(title, pills);
     const badge = document.createElement('span'); badge.className = 'ari-once-badge'; badge.textContent = '已触发'; badge.hidden = true; summary.append(badge);
     const meta = normalizeCommandMetadata(getMeta());
-    const refreshSummary = () => renderMetadataPills(pills, summarizeCommandMetadata(meta, { persistentAllowed, getThreads }));
+    const refreshSummary = () => renderMetadataPills(pills, summarizeCommandMetadata(meta, { narrativeEnabled, persistentAllowed, getThreads }));
     refreshSummary();
-    const row = document.createElement('div'); row.className = 'ari-group-actions'; details.append(row);
-    const select = (label, values, current, changed) => {
-        const wrapper = document.createElement('label'); wrapper.textContent = label;
-        const input = document.createElement('select'); input.setAttribute('aria-label', label); values.forEach(([value, text]) => input.append(new Option(text, value)));
-        input.value = current; input.addEventListener('change', () => changed(input.value)); wrapper.append(input); row.append(wrapper);
-        return input;
+    const hint = text => {
+        const note = document.createElement('small');
+        note.className = 'ari-meta-help'; note.textContent = text;
+        return note;
     };
+    function commonChoice(key, title, help) {
+        const label = document.createElement('label'), checkbox = document.createElement('input');
+        label.className = 'ari-once-choice';
+        checkbox.type = 'checkbox'; checkbox.checked = meta[key] === true;
+        checkbox.setAttribute('aria-label', title);
+        checkbox.setAttribute('aria-description', help);
+        checkbox.addEventListener('change', () => { meta[key] = checkbox.checked; save(); });
+        const copy = document.createElement('span');
+        copy.className = 'ari-meta-choice-copy';
+        copy.append(title, hint(help));
+        label.append(checkbox, copy); details.append(label);
+    }
     // Portable files do not distinguish a removed top-level link from a removed
     // condition link. Ask explicitly; never turn a condition into an active-thread gate.
     let associationChosen = !meta.needsBinding;
     const warning = document.createElement('p');
-    warning.textContent = '此指令需要重新确认剧情线绑定：在“剧情线”选择“无关联”或具体剧情线，并分别选择每个剧情线条件的目标后才能触发。';
+    warning.textContent = '请重新确认故事线绑定，并为每个故事线条件选择目标后再触发。';
     warning.hidden = !meta.needsBinding;
     const save = () => {
         const missingCondition = meta.conditions.some(condition => condition?.type === 'thread' &&
@@ -99,15 +111,10 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
         refreshSummary();
         setMeta(structuredClone(meta));
     };
-    select('效果', [['event','剧情推动'],['detail','氛围描写']], meta.effect, value => { meta.effect = value; save(); });
-    const onceLabel = document.createElement('label'), once = document.createElement('input');
-    onceLabel.className = 'ari-once-choice';
-    once.type = 'checkbox'; once.checked = meta.once;
-    once.addEventListener('change', () => { meta.once = once.checked; save(); });
-    onceLabel.append(once, ' 一次性事件（本聊天触发后不再重复）'); details.append(onceLabel);
-    select('主题', NARRATIVE_TOPICS.map(topic => [topic, TOPIC_LABELS[topic]]), meta.topic, value => { meta.topic = value; save(); });
-    function appendThreadChoices(input, savedId) {
-        const threads = getThreads();
+    if (narrativeEnabled && persistentAllowed) commonChoice('persistent', '每轮必发，不占剧情名额', '适合排版格式、文风等固定要求');
+    commonChoice('once', '本聊天只触发一次', '适合隐藏奇遇或重大转折，触发后自动跳过');
+
+    function appendThreadChoices(input, savedId, threads = getThreads()) {
         for (const thread of threads) input.append(new Option(thread.title, thread.id));
         if (savedId && !threads.some(thread => thread.id === savedId)) {
             const unavailable = new Option('其他聊天的剧情线（当前不可用）', savedId);
@@ -116,37 +123,69 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
         }
         input.value = savedId ?? '';
     }
-    const pendingBinding = '__ari_pending_binding__';
-    const threadOptions = [['', '无关联']];
-    if (!associationChosen) threadOptions.unshift([pendingBinding, '请选择关联方式']);
-    const association = select('剧情线', threadOptions, '', value => {
-        if (value === pendingBinding) return;
-        associationChosen = true;
-        if (value) meta.threadId = value; else delete meta.threadId;
-        save();
-    });
-    appendThreadChoices(association, meta.threadId);
-    if (!associationChosen) {
-        association.children[0].disabled = true;
-        association.value = pendingBinding;
+    let conditionPanel = details;
+    if (narrativeEnabled) {
+        const advanced = document.createElement('details');
+        advanced.className = 'ari-meta-advanced';
+        advanced.open = meta.needsBinding === true;
+        const heading = document.createElement('summary');
+        heading.append('导演调度与触发条件', hint('由故事神谕自动配置，通常无需手动修改'));
+        advanced.append(heading); details.append(advanced);
+        conditionPanel = advanced;
+        const row = document.createElement('div'); row.className = 'ari-group-actions'; advanced.append(row);
+        const select = (label, values, current, changed, help) => {
+            const wrapper = document.createElement('label'); wrapper.textContent = label;
+            const input = document.createElement('select'); input.setAttribute('aria-label', label);
+            for (const [value, text] of values) input.append(new Option(text, value));
+            input.value = current;
+            input.addEventListener('change', () => changed(input.value));
+            wrapper.append(input);
+            if (help) { wrapper.append(hint(help)); input.setAttribute('aria-description', help); }
+            row.append(wrapper); return { input, wrapper };
+        };
+        select('指令类型', [['event','推进大事'],['detail','渲染氛围']], meta.effect, value => { meta.effect = value; save(); },
+            '剧情增强会分别限制每轮数量，避免事件扎堆');
+        select('内容分类', [['general', TOPIC_LABELS.general], ...NARRATIVE_TOPICS.filter(topic => topic !== 'general').map(topic => [topic, TOPIC_LABELS[topic]])], meta.topic, value => { meta.topic = value; save(); },
+            '同类事件会自动冷却，张力和幕次也会调整各类事件的出现机会');
+        const threads = getThreads();
+        if (threads.length || meta.threadId) {
+            const pendingBinding = '__ari_pending_binding__';
+            const threadOptions = [['', '无关联']];
+            if (!associationChosen) threadOptions.unshift([pendingBinding, '请选择关联方式']);
+            const { input: association, wrapper } = select('仅在某条故事线进行中生效', threadOptions, '', value => {
+                if (value === pendingBinding) return;
+                associationChosen = true;
+                if (value) meta.threadId = value; else delete meta.threadId;
+                wrapper.hidden = !threads.length && !meta.threadId;
+                save();
+            }, '选择故事线后，这条指令只在该线活跃时触发');
+            appendThreadChoices(association, meta.threadId, threads);
+            if (!associationChosen) {
+                association.children[0].disabled = true;
+                association.value = pendingBinding;
+            }
+        } else if (!associationChosen) {
+            const clear = document.createElement('button');
+            clear.type = 'button'; clear.textContent = '确认不关联故事线';
+            clear.addEventListener('click', () => { associationChosen = true; clear.hidden = true; save(); });
+            advanced.append(clear);
+        }
+        advanced.append(warning);
     }
-    details.append(warning);
-    if (persistentAllowed) {
-        const label = document.createElement('label'), checkbox = document.createElement('input');
-        label.className = 'ari-once-choice';
-        checkbox.type = 'checkbox'; checkbox.checked = meta.persistent === true;
-        checkbox.addEventListener('change', () => { meta.persistent = checkbox.checked; save(); }); label.append(checkbox, ' 显式常驻（不占预算）'); details.append(label);
-    }
-    const heading = document.createElement('p'); heading.textContent = '条件：全部满足才触发'; details.append(heading);
-    const conditions = document.createElement('div'); details.append(conditions);
+    const heading = document.createElement('p'); heading.textContent = '触发条件（全部满足才触发）'; conditionPanel.append(heading);
+    if (!narrativeEnabled) conditionPanel.append(hint('普通模式检查本轮技能检定；其余条件在开启剧情增强后生效。'));
+    const conditions = document.createElement('div'); conditionPanel.append(conditions);
+    const defaults = { stat: { path: 'stat_data.', op: 'eq', value: '' }, thread: { threadId: '', status: 'active' },
+        skill: { outcome: 'critical_failure', skillName: '', includePassive: false } };
     const draw = () => {
         conditions.replaceChildren();
         meta.conditions.forEach((condition, index) => {
             const item = document.createElement('div'), kind = document.createElement('select'); kind.setAttribute('aria-label', `条件 ${index + 1} 类型`);
-            [['stat','MVU 变量'],['label','场景标签'],['thread','剧情线状态'],['skill','本轮技能检定']].forEach(([value,text]) => kind.append(new Option(text,value))); kind.value = condition.type;
+            const kinds = [['stat','MVU 变量'],['thread','剧情线状态'],['skill','本轮技能检定']];
+            if (condition.type === 'label') kinds.push(['label','场景标签（旧条件）']);
+            for (const [value, text] of kinds) kind.append(new Option(text, value));
+            kind.value = condition.type;
             kind.addEventListener('change', () => {
-                const defaults = { stat: { path: 'stat_data.', op: 'eq', value: '' }, label: { value: '' },
-                    thread: { threadId: '', status: 'active' }, skill: { outcome: 'critical_failure', skillName: '', includePassive: false } };
                 meta.conditions[index] = { type: kind.value, ...defaults[kind.value] };
                 save(); draw();
             }); item.append(kind);
@@ -183,7 +222,10 @@ export function mountMetadataEditor(container, getMeta, setMeta, { persistentAll
             const remove = document.createElement('button'); remove.type='button'; remove.textContent='删除条件'; remove.addEventListener('click', () => { meta.conditions.splice(index,1); save(); draw(); }); item.append(remove); conditions.append(item);
         });
     }; draw();
-    const add = document.createElement('button'); add.type='button'; add.textContent='＋ 添加条件'; add.addEventListener('click', () => { meta.conditions.push({ type:'stat', path:'stat_data.', op:'eq', value:'' }); save(); draw(); }); details.append(add);
+    const add = document.createElement('button'); add.type='button'; add.textContent='＋ 添加条件'; add.addEventListener('click', () => {
+        const type = narrativeEnabled ? 'stat' : 'skill';
+        meta.conditions.push({ type, ...defaults[type] }); save(); draw();
+    }); conditionPanel.append(add);
     container.append(details);
 }
 

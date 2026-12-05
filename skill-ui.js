@@ -14,6 +14,7 @@ export function mountSkillUI(dialog, getContext, service) {
     ];
     let metadata;
     let groupAction = '';
+    let pendingSwitch;
     const store = () => getContext().chatMetadata?.[SKILL_SETTINGS_KEY];
     const library = () => getContext().extensionSettings[SKILL_GROUPS_KEY];
     const selectedGroup = () => library().groups.find(group => group.id === store()?.groupId);
@@ -51,10 +52,51 @@ export function mountSkillUI(dialog, getContext, service) {
         service.resetSheet();
         save(); render();
     }
+    function clearSwitch() {
+        pendingSwitch = null;
+        $('#ari-skill-switch-confirm').hidden = true;
+    }
+    function finishSwitch(saveFirst = false) {
+        if (!isCurrent() || !pendingSwitch) return;
+        const { kind, id, from, chatId } = pendingSwitch;
+        if (from !== store().groupId || chatId !== getContext().chatId) { render(); return; }
+        let group = kind === 'group' ? library().groups.find(item => item.id === id) : null;
+        if (kind === 'group' && !group) { render(); return; }
+        if (saveFirst) {
+            try { saveSkillGroup(library(), from, store()); saveLibrary(); }
+            catch (error) { $('#ari-skill-switch-message').textContent = error.message; return; }
+        }
+        if (kind === 'template') {
+            group = addSkillTemplate(library(), id);
+            saveLibrary();
+        }
+        applyGroup(group);
+    }
+    function matchesSavedSheet(config, group) {
+        return (!config.skills.length || !skillErrors(config).length)
+            && skillGroupMatches(config, group ?? normalizeSkillSettings());
+    }
+    function requestSwitch(kind, id) {
+        if (!isCurrent()) return;
+        closeGroupForm();
+        const group = selectedGroup();
+        pendingSwitch = { kind, id, from: store().groupId, chatId: getContext().chatId };
+        if (matchesSavedSheet(store(), group)) {
+            finishSwitch();
+            return;
+        }
+        $('#ari-skill-group').value = group?.id ?? '';
+        $('#ari-skill-switch-save').hidden = !group;
+        const target = (kind === 'template' ? SKILL_TEMPLATES : library().groups).find(item => item.id === id);
+        $('#ari-skill-switch-message').textContent = `当前技能表有未保存到组的修改。载入“${target.name}”前如何处理？`;
+        $('#ari-skill-switch-confirm').hidden = false;
+        $('#ari-skill-switch-cancel').focus();
+    }
     function openGroupForm(action) {
         if (!isCurrent()) return;
         const group = selectedGroup();
         if (['rename', 'delete'].includes(action) && !group) return;
+        clearSwitch();
         groupAction = action;
         const labels = { new: '新建空白技能配置组', copy: '将当前技能表另存为', rename: '重命名技能配置组', delete: `删除“${group?.name}”？` };
         $('#ari-skill-group-form-label').textContent = labels[action];
@@ -157,8 +199,10 @@ export function mountSkillUI(dialog, getContext, service) {
         if (metadata !== getContext().chatMetadata) { render(); return; }
         const state = service.view();
         const config = syncSkillBudget(store() ?? state.config);
+        if (pendingSwitch && matchesSavedSheet(config, selectedGroup())) clearSwitch();
         renderGroups();
         $('#ari-skills-enabled').checked = config.enabled;
+        $('#ari-skills-mode').disabled = $('#ari-skills-max').disabled = !canEdit() || !config.enabled;
         const passiveStatus = $('#ari-passive-summary-status');
         passiveStatus.textContent = config.passiveEnabled ? `已开启 · ${config.passiveChance}%` : '已关闭';
         passiveStatus.dataset.enabled = String(config.passiveEnabled);
@@ -176,8 +220,7 @@ export function mountSkillUI(dialog, getContext, service) {
         $('#ari-skill-migration-note').hidden = !config.migrationSnapshot;
         const total = skillPointTotal(config);
         const validLimit = Number.isSafeInteger(config.pointLimit) && config.pointLimit >= 0;
-        $('#ari-skill-point-total').textContent = !validLimit ? `已分配 ${total} 点，请填写有效总上限。`
-            : `已分配 ${total} / ${config.pointLimit} 点 · ${total > config.pointLimit ? `超出 ${total - config.pointLimit} 点，仍可使用和分享` : `剩余 ${config.pointLimit - total} 点`}`;
+        $('#ari-skill-point-total').textContent = `当前净加值 ${total} / 预算 ${validLimit ? config.pointLimit : '待填写'}`;
         $('#ari-skill-point-total').dataset.overspent = String(validLimit && total > config.pointLimit);
         $('#ari-skill-point-suggestion').textContent = `推荐 ${recommendedPointLimit(config)} 点：${config.skills.length} 项技能 × 默认加值 ${defaultSkillModifier(config.diceSides)}。当前为${config.pointLimitMode === 'auto' ? '自动预算，随技能数量调整' : '自定义预算'}，正负加值相抵。`;
         if (config.pointLimitMode === 'auto') $('#ari-skill-point-limit').value = config.pointLimit;
@@ -233,6 +276,7 @@ export function mountSkillUI(dialog, getContext, service) {
         $('#ari-skills-empty').hidden = config.skills.length > 0;
     }
     function render() {
+        clearSwitch();
         closeGroupForm();
         metadata = getContext().chatMetadata;
         if (metadata) metadata[SKILL_SETTINGS_KEY] = service.settings();
@@ -254,8 +298,13 @@ export function mountSkillUI(dialog, getContext, service) {
     $('#ari-skill-group').addEventListener('change', event => {
         if (!isCurrent()) return;
         const group = library().groups.find(item => item.id === event.target.value);
-        if (group) applyGroup(group);
-        else { store().groupId = ''; save(); closeGroupForm(); refresh(); }
+        if (group) requestSwitch('group', group.id);
+        else { clearSwitch(); store().groupId = ''; save(); closeGroupForm(); refresh(); }
+    });
+    $('#ari-skill-switch-save').addEventListener('click', () => finishSwitch(true));
+    $('#ari-skill-switch-discard').addEventListener('click', () => finishSwitch());
+    $('#ari-skill-switch-cancel').addEventListener('click', () => {
+        clearSwitch(); renderGroups(); $('#ari-skill-group').focus();
     });
     dialog.querySelectorAll('[data-skill-group-action]').forEach(button => button.addEventListener('click', () => openGroupForm(button.dataset.skillGroupAction)));
     $('#ari-skill-group-cancel').addEventListener('click', closeGroupForm);
@@ -263,10 +312,10 @@ export function mountSkillUI(dialog, getContext, service) {
     $('#ari-save-skill-group').addEventListener('click', () => {
         if (!isCurrent()) return;
         if (!selectedGroup()) { openGroupForm('copy'); return; }
-        try { saveSkillGroup(library(), store().groupId, store()); saveLibrary(); refresh(); }
+        try { saveSkillGroup(library(), store().groupId, store()); saveLibrary(); clearSwitch(); refresh(); }
         catch (error) { $('#ari-skill-group-status').textContent = error.message; }
     });
-    $('#ari-load-skill-group').addEventListener('click', () => { if (selectedGroup()) applyGroup(selectedGroup()); });
+    $('#ari-load-skill-group').addEventListener('click', () => { if (selectedGroup()) requestSwitch('group', selectedGroup().id); });
     const templateSelect = $('#ari-skill-template');
     templateSelect.replaceChildren(...SKILL_TEMPLATES.map(template => new Option(`${template.name}（${template.skills.length} 项）`, template.id)));
     const refreshTemplate = () => {
@@ -275,8 +324,7 @@ export function mountSkillUI(dialog, getContext, service) {
     templateSelect.addEventListener('change', refreshTemplate); refreshTemplate();
     $('#ari-add-skill-template').addEventListener('click', () => {
         if (!isCurrent()) return;
-        const selected = addSkillTemplate(library(), templateSelect.value);
-        saveLibrary(); applyGroup(selected);
+        requestSwitch('template', templateSelect.value);
     });
     $('#ari-skills-enabled').addEventListener('change', event => { store().enabled = event.target.checked; save(); refresh(); });
     $('#ari-skills-dice').addEventListener('change', event => { store().diceSides = Number(event.target.value); save(); renderRows(); refresh(); });

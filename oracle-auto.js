@@ -1,7 +1,7 @@
 import { AUTO_GROUP_PREFIX, DICE_SIDES, SETTINGS_KEY, createGroup, createRule, deckStatus, uniqueGroupName } from './core.js';
 import { collectDrawState } from './draw-state.js';
 import { ORACLE_SETTINGS_KEY, validateGeneratedConfig } from './oracle-config.js';
-import { autoOracleState, autoScene, composeAutoSettings, deckSignature, readDeckSignature, reconcileAutoOracleState, saveAutoOracleState } from './oracle-auto-state.js';
+import { autoCommandMapping, autoOracleState, autoScene, composeAutoSettings, deckSignature, readDeckSignature, reconcileAutoOracleState, saveAutoOracleState } from './oracle-auto-state.js';
 import { narrativeConfig, readStatPath, refreshNarrativeScene, effectiveNarrativeGroups } from './narrative.js';
 import { mvuApi } from './mvu-skills.js';
 
@@ -71,7 +71,7 @@ function formSettings(values, current) {
     const { interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange,
         drawMode, triggerMode, deckThreshold, startMode, appendTargetId, replaceTargetId } = { ...current, ...values };
     if (!Number.isSafeInteger(interval) || interval < 1) throw new Error('生成间隔须为大于等于 1 的整数。');
-    if (!DICE_SIDES.includes(diceSides) || !Number.isSafeInteger(commandCount) || commandCount < 1 || commandCount > diceSides || !Number.isSafeInteger(ruleCount) || ruleCount < 1 || ruleCount > 10 || !['first', 'even'].includes(mapping)) throw new Error('骰子数量须为 1 到 10，指令条数须为 1 到骰子面数。');
+    if (!DICE_SIDES.includes(diceSides) || !Number.isSafeInteger(commandCount) || commandCount < 1 || commandCount > diceSides || !Number.isSafeInteger(ruleCount) || ruleCount < 1 || ruleCount > 10) throw new Error('骰子数量须为 1 到 10，指令条数须为 1 到骰子面数。');
     if (typeof triggerOnSceneChange !== 'boolean') throw new Error('场景变化联动必须为布尔值。');
     if (!['immediate', 'wait'].includes(startMode)) throw new Error('请选择开启时的生成方式。');
     if ([appendTargetId, replaceTargetId].some(id => id !== null && (typeof id !== 'string' || !id)))
@@ -80,8 +80,10 @@ function formSettings(values, current) {
     if (!['floor', 'deck', 'both'].includes(triggerMode) || !['dice', 'deck'].includes(drawMode)) throw new Error('请选择有效的触发策略与抽取方式。');
     if (!Number.isSafeInteger(deckThreshold) || deckThreshold < 0 || deckThreshold > 99) throw new Error('补货阈值须为 0 到 99 的整数。');
     if (triggerMode !== 'floor' && deckThreshold >= commandCount) throw new Error('补货阈值必须小于每骰指令条数。');
-    return { interval, prompt, commandCount, ruleCount, diceSides, mapping, appendMode, triggerOnSceneChange,
-        startMode, appendTargetId, replaceTargetId, drawMode: triggerMode === 'floor' ? drawMode : 'deck', triggerMode, deckThreshold };
+    const effectiveDrawMode = triggerMode === 'floor' ? drawMode : 'deck';
+    if (effectiveDrawMode === 'dice' && !['first', 'even', 'prefix', 'spread'].includes(mapping)) throw new Error('请选择有效的指令映射。');
+    return { interval, prompt, commandCount, ruleCount, diceSides, mapping: autoCommandMapping(mapping, effectiveDrawMode), appendMode, triggerOnSceneChange,
+        startMode, appendTargetId, replaceTargetId, drawMode: effectiveDrawMode, triggerMode, deckThreshold };
 }
 
 export function installAutoOracle(getContext, service, {
@@ -291,9 +293,10 @@ export function installAutoOracle(getContext, service, {
                 rule.commands = Array(20).fill('');
                 rule.commandMetadata = Array(20).fill(null);
                 rule.ranges = [];
+                const spread = autoCommandMapping(settings.mapping, rule.drawMode) === 'even';
                 commands.forEach((command, i) => {
-                    const from = settings.mapping === 'even' ? Math.floor(i * settings.diceSides / settings.commandCount) + 1 : i + 1;
-                    const to = settings.mapping === 'even' ? Math.floor((i + 1) * settings.diceSides / settings.commandCount) : from;
+                    const from = spread ? Math.floor(i * settings.diceSides / settings.commandCount) + 1 : i + 1;
+                    const to = spread ? Math.floor((i + 1) * settings.diceSides / settings.commandCount) : from;
                     const metadata = entries[i].metadata;
                     if (metadata?.persistent) throw new Error('自动生成不能创建常驻指令。');
                     if (settings.diceSides === 100) rule.ranges.push({ range: from === to ? String(from) : `${from}-${to}`, command, ...(metadata ? { metadata } : {}) });

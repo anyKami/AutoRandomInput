@@ -175,14 +175,23 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         const firstCard = query('.ari-command-card');
         const metadata = firstCard.querySelector('.ari-meta-summary');
         check('默认指令设置保持空摘要', metadata.children.length === 0 && firstCard.querySelector('.ari-once-badge').hidden);
-        set('.ari-command-card [aria-label="主题"]','conflict');
-        check('折叠时可见主题摘要', !firstCard.querySelector('details').open && metadata.querySelector('[data-kind="topic"]').textContent === '冲突');
-        set('.ari-command-card [aria-label="主题"]','general');
+        check('普通模式仅展示常用设置', !firstCard.querySelector('.ari-meta-advanced') && !!firstCard.querySelector('.ari-once-choice'));
         set('#ari-draw-mode','deck');
+        check('牌库显示有效牌数和空槽提示', query('#ari-probability').textContent.includes('张有效牌') && query('#ari-command-0').placeholder.includes('不加入牌库'));
         check('牌库编辑器显示剩余牌数与洗牌入口', !query('#ari-deck-status').hidden && !query('#ari-shuffle').hidden);
         set('#ari-draw-mode','dice');
         query('#ari-tab-skills').click();
         check('技能页可直接操作顶栏总开关', query('#ari-enabled').closest('label').getClientRects().length > 0);
+        if (matchMedia('(max-width: 640px)').matches) {
+            const top = selector => query(selector).getBoundingClientRect().top;
+            check('手机技能设置排在技能表之前', top('#ari-generate-skills') < top('#ari-skills-title') && top('#ari-passive-summary-status') < top('#ari-skills-title'));
+        }
+        check('技能预算默认收起', !query('.ari-skill-budget').open && query('#ari-skill-point-total').textContent.includes('当前净加值'));
+        query('#ari-transfer-toggle').click();
+        check('从技能页打开时默认导出技能配置', query('#ari-export-source').value === 'skills');
+        set('#ari-export-source', 'random');
+        check('可在面板内切换导出随机配置', !query('#ari-export-current').disabled && query('#ari-export-current-note').textContent.includes('备用条目'));
+        query('#ari-transfer-back').click();
         check('技能页包含被动暗骰设置和历史', !!query('#ari-passive-difficulty') && !!query('#ari-passive-result'));
         query('#ari-tab-narrative').click();
         const storyButton = text => [...query('#ari-narrative-panel').querySelectorAll('button')].find(b => b.textContent === text);
@@ -199,6 +208,9 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         set('[aria-label^="启用动态张力曲线"]', true);
         storyButton('开启剧情增强').click();
         query('#ari-tab-random').click();
+        set('.ari-command-card [aria-label="内容分类"]','conflict');
+        check('剧情增强下分类实时进入摘要', query('.ari-command-card .ari-meta-summary [data-kind="topic"]').textContent === '冲突');
+        set('.ari-command-card [aria-label="内容分类"]','general');
         check('剧情增强开启时提示本页仅编辑配置组', !query('#ari-narrative-routing-note').hidden);
         query('#ari-tab-narrative').click();
         storyButton('返回剧情').click();
@@ -262,12 +274,30 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         check('聊天内可以在关闭状态配置或单次生成', !query('#ari-auto-oracle-form').hidden && !query('#ari-auto-oracle-regenerate').disabled);
         set('#ari-auto-oracle-trigger-mode','deck');
         check('余量补货联动牌库模式并显示阈值', query('#ari-auto-oracle-draw-mode').value === 'deck' && !query('#ari-auto-oracle-deck-options').hidden);
+        check('牌库强制单张映射', query('#ari-auto-oracle-mapping-choice').hidden && !query('#ari-auto-oracle-mapping-note').hidden);
+        set('#ari-auto-oracle-scene', true);
+        check('换场自动生成提示缺少的前提', !query('#ari-auto-oracle-scene-warning').hidden && query('#ari-auto-oracle-scene-requirements').textContent.includes('开启剧情增强'));
+        query('#ari-auto-oracle-open-narrative').click();
+        const scenePath = query('[aria-label="MVU 场景路径（可留空）"]');
+        const pathBox = scenePath.getBoundingClientRect(), panelBox = query('#ari-narrative-panel').getBoundingClientRect();
+        check('换场提醒展开高级设置并定位到场景路径', scenePath.closest('details').open && document.activeElement === scenePath
+            && pathBox.top >= panelBox.top && pathBox.bottom <= panelBox.bottom);
+        query('#ari-tab-settings').click();
+        set('#ari-auto-oracle-scene', false);
         set('#ari-auto-oracle-start-mode','wait');
         set('#ari-auto-oracle-enabled',true);
         check('选择等待后直接开启', query('#ari-auto-oracle-enabled').checked && !query('#ari-auto-oracle-regenerate').disabled);
         set('#ari-auto-oracle-enabled',false);
         set('#ari-auto-oracle-trigger-mode','floor');
         query('#ari-tab-skills').click();
+        query('#ari-generate-skills').click();
+        const visibleSuggestions = () => [...query('#ari-oracle-constraints').children].filter(label => !label.hidden).length;
+        check('技能神谕仅显示六项技能建议', visibleSuggestions() === 6);
+        set('#ari-oracle-target', 'random');
+        check('随机神谕仅显示两项随机指令建议', visibleSuggestions() === 2);
+        set('#ari-oracle-target', 'arc');
+        check('弧线神谕收起随机和技能建议', visibleSuggestions() === 0 && query('#ari-oracle-constraint-section').hidden);
+        query('#ari-oracle-back').click();
         const passiveStatus = query('#ari-passive-summary-status');
         set('#ari-passive-chance', '65');
         set('#ari-passive-enabled', true);

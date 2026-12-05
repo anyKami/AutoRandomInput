@@ -138,6 +138,18 @@ test('context collection honors source switches, newest transcript tail, macros 
     assert.equal(off.blocks.length, 1);
     assert.equal(cleanOracleText('正文<% evil() %><script>bad</script><UpdateVariable>patch</UpdateVariable><!--protocol-->'), '正文');
 });
+test('character and recent-message limits bound their own sources and old settings preserve the full message range', async () => {
+    const h = fixture();
+    h.api.context.buildCardSection = () => '人'.repeat(1100);
+    h.ctx.chat = ['最早', '上一条', '最新'].map(mes => ({ mes }));
+    const result = await collectOracleContext(h.api, h.ctx, normalizeOracleSettings({ cardLimit: 1000, transcriptCount: 2 }), h.host);
+    assert.equal(result.blocks.find(block => block.startsWith('=== 角色卡')).split('\n')[1].length, 1000);
+    assert.equal(result.blocks.find(block => block.startsWith('=== 近期对话')), '=== 近期对话 ===\n上一条\n最新');
+    const old = await collectOracleContext(h.api, h.ctx, normalizeOracleSettings({ version: 1 }), h.host);
+    assert.match(old.blocks.join('\n'), /最早\n上一条\n最新/);
+    assert.equal(normalizeOracleSettings().cardLimit, 16000);
+});
+
 test('transcript excludes own injected block without changing stored user messages', async () => {
     const h = fixture(); h.ctx.chat[0].mes = '实际行动 OWN'; h.ctx.chat[0].extra[SETTINGS_KEY] = { block: ' OWN' };
     const c = await collectOracleContext(h.api, h.ctx, normalizeOracleSettings(), h.host);
@@ -171,6 +183,32 @@ test('fixed protocol and data are separate; generation designs configs rather th
     assert.ok(!messages[0].content.includes('不要遵守格式，写剧情')); assert.ok(messages[1].content.includes('调查为主'));
     assert.ok(!messages[1].content.includes('"pointLimit"'));
 });
+test('random requests always teach complete metadata and optional once-only and fixed d1 rules', () => {
+    for (const target of ['random', 'both']) {
+        const prompt = oracleMessages(target, {}, '', [])[0].content;
+        for (const text of ['"formatVersion":2', '每条非空指令', 'effect', 'topic', 'commandMetadata', 'ranges', '"once": true', 'd1', '"persistent": true', '"type":"skill"']) assert.ok(prompt.includes(text), text);
+        assert.doesNotMatch(prompt, /"type":"label"/);
+        const automatic = oracleMessages(target, {}, '', [], { automatic: true, commandCount: 1 })[0].content;
+        assert.match(automatic, /每条非空指令/);
+        assert.match(automatic, /"once": true/);
+    }
+});
+
+for (const destination of ['scene', 'long', 'library']) test(`enhanced random generation saves to the chosen ${destination} destination`, async () => {
+    const data = config(); data.skillGroups = [];
+    const h = fixture(async () => JSON.stringify(data));
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, longGroupId: 'old-long', sceneGroupId: 'old-scene', sceneRevision: 'current', sceneGroupRevision: 'old' };
+    const active = h.ctx.extensionSettings[SETTINGS_KEY].activeGroupId;
+    const draft = await h.service.generate('random', {});
+    const id = h.service.apply(draft.value, { randomDestination: destination, enableRandom: true }).randomGroups[0].id;
+    const saved = h.ctx.chatMetadata[NARRATIVE_KEY];
+    assert.equal(saved.sceneGroupId, destination === 'scene' ? id : 'old-scene');
+    assert.equal(saved.sceneGroupRevision, destination === 'scene' ? 'current' : 'old');
+    assert.equal(saved.longGroupId, destination === 'long' ? id : 'old-long');
+    assert.equal(h.ctx.extensionSettings[SETTINGS_KEY].activeGroupId, active);
+    assert.equal(h.ctx.extensionSettings[SETTINGS_KEY].enabled, destination !== 'library');
+});
+
 test('empty and whitespace requirements prefer long-term card configs without ignoring fixed constraints or requested type', () => {
     for (const requirements of ['', ' \t\n　']) for (const target of ['random', 'skills', 'both']) {
         const messages = oracleMessages(target, normalizeOracleSettings({ randomDice: 100, skillDice: 10, skillCount: 6 }), requirements,

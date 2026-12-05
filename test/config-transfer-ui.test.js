@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SETTINGS_KEY, createGroup, normalizeSettings } from '../core.js';
+import { SKILL_SETTINGS_KEY, normalizeSkillSettings } from '../skills.js';
 import { SKILL_GROUPS_KEY } from '../skill-groups.js';
 import { NARRATIVE_KEY, normalizeNarrativeConfig } from '../narrative.js';
 import { AUTO_ORACLE_KEY, autoOracleOwner, autoScene } from '../oracle-auto-state.js';
@@ -137,4 +138,21 @@ test('ordinary current-group export keeps its naming and selection-change guard'
     await h.exportCurrent();
     assert.equal(h.downloads.length, 1);
     assert.match(h.status(), /重新打开/);
+});
+
+test('export source follows the opening tab and can switch both ways in the panel', async t => {
+    const h = fixture(t);
+    h.ctx.chatMetadata[SKILL_SETTINGS_KEY] = normalizeSkillSettings({ version: 2, skills: [{ name: '侦察', modifier: 2 }] });
+    h.node('#ari-tab-skills').setAttribute('aria-selected', 'true');
+    await h.open();
+    const source = h.node('#ari-export-source');
+    assert.equal(source.value, 'skills');
+    source.value = 'random'; await source.fire('change');
+    await h.exportCurrent();
+    assert.deepEqual((await h.downloaded()).randomGroups.map(g => g.name), [h.long.name, h.scene.name]);
+    source.value = 'skills'; await source.fire('change');
+    await h.exportCurrent();
+    const file = await h.downloaded();
+    assert.equal(file.randomGroups.length, 0);
+    assert.equal(file.skillGroups[0].skills[0].name, '侦察');
 });

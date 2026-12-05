@@ -1644,3 +1644,23 @@ test('late scene writes wait for visible data; append uses the long group and le
     assert.equal(sceneGroup.rules.length,1);
     h.controller.stop();
 });
+
+for (const diceSides of [20, 100]) for (const mapping of ['even', 'spread']) {
+    test(`d${diceSides} deck stores each generated command once after restoring ${mapping} mapping`, async () => {
+        const parameters = { diceSides, commandCount: 3, ruleCount: 1, drawMode: 'deck', mapping };
+        const h = fixture({ saved: parameters, run: async () => JSON.stringify(autoBundle(parameters)) });
+        assert.equal(h.controller.state().mapping, 'prefix');
+        await h.controller.regenerate();
+        const [rule] = activeGroup(effectiveRandomSettings(h.ctx)).rules;
+        assert.equal(rule.drawMode, 'deck');
+        const commands = diceSides === 100 ? rule.ranges.map(row => row.command) : rule.commands.filter(Boolean);
+        assert.deepEqual(commands, ['新的剧情变化', '指令 2', '指令 3']);
+        if (diceSides === 100) assert.deepEqual(rule.ranges.map(row => row.range), ['1', '2', '3']);
+        else assert.deepEqual(rule.commands.slice(3), Array(17).fill(''));
+        assert.equal(h.ctx.chatMetadata[AUTO_ORACLE_KEY].mapping, 'prefix');
+        h.controller.update({ drawMode: 'dice', mapping });
+        assert.equal(h.controller.state().mapping, 'even');
+        h.controller.update({ triggerMode: 'both', mapping });
+        assert.equal(h.ctx.chatMetadata[AUTO_ORACLE_KEY].mapping, 'prefix');
+    });
+}

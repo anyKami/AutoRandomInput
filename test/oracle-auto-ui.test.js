@@ -57,7 +57,7 @@ function fixture({ chat = [{}], hasMasterCallback = true } = {}) {
     ui = mountAutoOracleUI(dialog, () => ctx, controller, hasMasterCallback ? enabled => {
         calls.push(['master', enabled]);
         ctx.extensionSettings[SETTINGS_KEY].enabled = enabled;
-    } : undefined);
+    } : undefined, () => calls.push(['narrative-settings']));
     const fire = (id, type) => node(id).dispatchEvent(new Event(type, { cancelable: true }));
     const enable = () => { node('enabled').checked = true; fire('enabled', 'change'); };
     return { node, fire, enable, ctx, calls, controller, dialog, ui };
@@ -205,6 +205,7 @@ for (const mode of ['deck', 'both']) test(`floor preserves the hidden threshold 
 
 test('a rejected form update restores saved group selections as well as numeric controls', () => {
     const h = fixture();
+    h.node('placement').value = 'replace'; h.fire('placement', 'change');
     h.controller.update = () => { throw new Error('保存校验失败'); };
     h.node('replace-target').value = 'manual';
     h.fire('replace-target', 'change');
@@ -216,15 +217,28 @@ test('a rejected form update restores saved group selections as well as numeric 
 
 test('replacement and append destinations are explicit, chat-local form choices', () => {
     const h = fixture();
-    assert.equal(h.node('replace-target').value, '');
+    assert.equal(h.node('placement').value, 'dedicated');
+    assert.equal(h.node('replace-choice').hidden, true);
+    assert.equal(h.node('append-choice').hidden, true);
+    h.node('placement').value = 'replace'; h.fire('placement', 'change');
+    assert.equal(h.node('replace-choice').hidden, false);
+    assert.equal(h.node('regenerate').disabled, true);
+    assert.deepEqual(h.calls, [], 'choosing replacement alone cannot retarget a running automatic job');
     h.node('replace-target').value = 'manual'; h.fire('replace-target', 'change');
     assert.match(h.node('append-note').textContent, /其他引用此组/);
     assert.equal(h.calls.at(-1)[1].replaceTargetId, 'manual');
-    h.node('append').checked = true; h.fire('append', 'change');
+    assert.equal(h.node('regenerate').disabled, false);
+    h.node('placement').value = 'append'; h.fire('placement', 'change');
     assert.equal(h.node('append-choice').hidden, false);
     assert.equal(h.node('replace-choice').hidden, true);
     h.node('append-target').value = 'manual'; h.fire('append-target', 'change');
     assert.equal(h.calls.at(-1)[1].appendTargetId, 'manual');
+    assert.equal(h.calls.at(-1)[1].appendMode, true);
+    assert.equal(h.calls.at(-1)[1].replaceTargetId, null);
+    h.node('placement').value = 'dedicated'; h.fire('placement', 'change');
+    assert.equal(h.calls.at(-1)[1].appendMode, false);
+    assert.equal(h.calls.at(-1)[1].appendTargetId, null);
+    assert.equal(h.calls.at(-1)[1].replaceTargetId, null);
     h.ctx.chatMetadata = {}; h.ui.refresh();
     assert.equal(h.node('replace-target').value, '');
     assert.equal(h.node('append-target').value, '');
@@ -273,4 +287,76 @@ test('legacy group IDs distinguish the dedicated group from externally targeted 
     ctx.chatMetadata[AUTO_ORACLE_KEY].ownedGroupId = group.id;
     assert.equal(isAutoDedicatedGroup(group, ctx), true);
     assert.equal(isAutoDedicatedGroup(null), false);
+});
+
+test('deck mapping is fixed for both explicit deck draws and automatic replenishment', () => {
+    const h = fixture();
+    const change = (id, value) => { h.node(id).value = value; h.fire(id, 'change'); };
+    change('mapping', 'even');
+    change('draw-mode', 'deck');
+    assert.equal(h.node('mapping').disabled, true);
+    assert.equal(h.node('mapping-choice').hidden, true);
+    assert.equal(h.node('mapping-note').hidden, false);
+    assert.equal(h.calls.at(-1)[1].mapping, 'prefix');
+    change('draw-mode', 'dice');
+    assert.equal(h.node('mapping-choice').hidden, false);
+    assert.equal(h.node('mapping-note').hidden, true);
+    assert.equal(h.node('mapping').disabled, false);
+    assert.equal(h.calls.at(-1)[1].mapping, 'even');
+    change('trigger-mode', 'both');
+    assert.equal(h.node('mapping').disabled, true);
+    assert.equal(h.calls.at(-1)[1].mapping, 'prefix');
+});
+
+test('restored auto destinations use the saved append or replacement position', () => {
+    const h = fixture();
+    for (const [saved, expected, target] of [
+        [{ appendMode: true, appendTargetId: 'manual', replaceTargetId: 'gone' }, 'append', 'manual'],
+        [{ appendMode: true }, 'append', ''],
+        [{ replaceTargetId: 'gone' }, 'replace', 'gone'],
+    ]) {
+        h.ctx.chatMetadata = { [AUTO_ORACLE_KEY]: saved };
+        h.ui.refresh();
+        assert.equal(h.node('placement').value, expected);
+        assert.equal(h.node(expected + '-target').value, target);
+        assert.equal(h.node(expected + '-choice').hidden, false);
+    }
+});
+
+test('scene-change reminder names missing prerequisites, updates when configured, and opens narrative settings', () => {
+    const h = fixture();
+    assert.equal(h.node('scene-warning').hidden, true);
+    h.node('scene').checked = true; h.fire('scene', 'change');
+    assert.equal(h.node('scene-warning').hidden, false);
+    assert.match(h.node('scene-requirements').textContent, /开启剧情增强并填写 MVU 场景变量路径/);
+    h.fire('open-narrative', 'click');
+    assert.deepEqual(h.calls.at(-1), ['narrative-settings']);
+    h.ctx.chatMetadata[NARRATIVE_KEY] = { enabled: true, scenePath: '  ' };
+    h.ui.refresh();
+    assert.match(h.node('scene-requirements').textContent, /填写 MVU 场景变量路径/);
+    assert.doesNotMatch(h.node('scene-requirements').textContent, /开启剧情增强/);
+    h.ctx.chatMetadata[NARRATIVE_KEY].scenePath = '城镇.地点'; h.ui.refresh();
+    assert.equal(h.node('scene-warning').hidden, true);
+    h.ctx.chatMetadata[NARRATIVE_KEY].enabled = false; h.ui.refresh();
+    assert.match(h.node('scene-requirements').textContent, /开启剧情增强/);
+    assert.doesNotMatch(h.node('scene-requirements').textContent, /填写/);
+    h.node('scene').checked = false; h.fire('scene', 'change');
+    assert.equal(h.node('scene-warning').hidden, true);
+});
+
+test('a refreshed group list cannot silently confirm a former replacement while picking a new one', () => {
+    const h = fixture();
+    h.ctx.chatMetadata = { [AUTO_ORACLE_KEY]: { appendMode: true, appendTargetId: 'manual', replaceTargetId: 'manual' } };
+    h.ui.refresh();
+    h.node('placement').value = 'replace'; h.fire('placement', 'change');
+    h.ctx.extensionSettings[SETTINGS_KEY].groups.push({ id: 'new', name: '新组' });
+    h.ui.refresh();
+    assert.equal(h.node('replace-target').value, '');
+    assert.equal(h.node('regenerate').disabled, true);
+    h.node('prompt').value = '保留修改'; h.fire('prompt', 'input');
+    assert.equal(h.controller.state().appendMode, true);
+    h.node('replace-target').value = 'new'; h.fire('replace-target', 'change');
+    assert.equal(h.controller.state().appendMode, false);
+    assert.equal(h.controller.state().replaceTargetId, 'new');
+    assert.equal(h.controller.state().appendTargetId, null);
 });
