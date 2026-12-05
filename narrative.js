@@ -59,10 +59,17 @@ export function saveNarrativeConfig(ctx, value) {
     ctx.chatMetadata[NARRATIVE_KEY] = normalizeNarrativeConfig(value);
     if (ctx.saveMetadataDebounced) ctx.saveMetadataDebounced(); else if (ctx.saveMetadata) void ctx.saveMetadata();
 }
+export function hasNarrativeSceneChanged(previous, current) {
+    return previous != null && current != null && JSON.stringify(previous) !== JSON.stringify(current);
+}
+
 export function refreshNarrativeScene(ctx, config, data) {
     const value = config.scenePath && data?.stat_data ? readStatPath(data.stat_data, config.scenePath) : undefined;
-    if (value !== undefined && JSON.stringify(value) !== JSON.stringify(config.sceneValue)) {
-        config.sceneValue = structuredClone(value); config.sceneRevision = narrativeId(); config.configVersion++;
+    const changed = hasNarrativeSceneChanged(config.sceneValue, value);
+    if (value != null && (config.sceneValue == null || changed)) {
+        if (changed) config.sceneRevision = narrativeId();
+        config.sceneValue = structuredClone(value);
+        config.configVersion++;
         saveNarrativeConfig(ctx, config);
     }
     return config;
@@ -105,6 +112,29 @@ export function checkConditions(conditions, { stat, ready, labels = [], threads 
         default: return false;
         }
     });
+}
+
+const rollReasons = {
+    blank: '空白，已跳过', invalid_ranges: '范围配置错误', needs_binding: '等待绑定剧情线', thread_inactive: '剧情线未活跃',
+    blocked_topic: '主题已屏蔽', muted: '主题已屏蔽', cooldown: '主题冷却中', budget: '预算不足',
+    duplicate_topic: '本轮主题重复', duplicate_thread: '本轮剧情线重复', once_used: '一次性事件已触发，已跳过',
+    deck_exhausted: '牌库已全部耗尽', selected: '已注入', persistent: '常驻已注入',
+};
+const selectedRoll = roll => roll.reason === 'selected' || roll.reason === 'persistent';
+
+export function isRollHit(record, roll, groupId) {
+    if (!record || !roll || (roll.groupId ?? record.groupId) !== groupId) return false;
+    return record.narrative ? selectedRoll(roll) && record.narrative.injected !== false : !roll.skipped && !roll.error;
+}
+
+export function rollOutcomeText(record, roll) {
+    if (roll.reason === 'conditions') return record.narrative ? '条件不满足或 MVU 未就绪' : '条件不满足，已跳过';
+    if (selectedRoll(roll) && record.narrative?.injected === false) return '已入选，发送时未注入';
+    if (roll.reason) return rollReasons[roll.reason] ?? roll.reason;
+    if (roll.error) return `未投掷：${roll.error}`;
+    if (record.narrative) return '未记录筛选原因';
+    if (roll.sides === 100) return roll.uncovered ? '未覆盖此骰点，已跳过' : `命中 ${roll.range}${roll.skipped ? ' · 空白，已跳过' : ''}`;
+    return roll.skipped ? '空白，已跳过' : `命中第 ${roll.result} 条`;
 }
 
 export function effectiveNarrativeGroups(settings, config, beat) {

@@ -143,6 +143,18 @@ test('transcript excludes own injected block without changing stored user messag
     const c = await collectOracleContext(h.api, h.ctx, normalizeOracleSettings(), h.host);
     assert.ok(!c.blocks.join('\n').includes('OWN')); assert.equal(h.ctx.chat[0].mes, '实际行动 OWN');
 });
+test('transcript strips the selected user swipe block and preserves the stored message', async () => {
+    const h = fixture();
+    const extra = block => ({ [SETTINGS_KEY]: { block } });
+    const message = { is_user: true, swipe_id: 1, mes: '行动一 当前指令',
+        swipes: ['旧行动 旧指令', '行动一 当前指令'], extra: extra(' 旧指令'),
+        swipe_info: [{ extra: extra(' 旧指令') }, { extra: extra(' 当前指令') }] };
+    h.ctx.chat = [message];
+    const original = structuredClone(message);
+    const context = await collectOracleContext(h.api, h.ctx, normalizeOracleSettings({ includeMvu: false, includeCard: false, worldInfo: 'off' }), h.host);
+    assert.deepEqual(context.blocks, ['=== 近期对话 ===\n行动一']);
+    assert.deepEqual(message, original);
+});
 test('new default context limits keep the latest 24000 transcript characters and first 80000 worldbook characters', async () => {
     const h = fixture(); h.ctx.chat[0].mes = '旧'.repeat(1000) + '近'.repeat(24000);
     h.api.context.buildWorldInfo = async () => '书'.repeat(80000) + '尾'.repeat(1000);

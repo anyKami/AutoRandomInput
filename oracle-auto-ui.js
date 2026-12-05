@@ -1,7 +1,8 @@
 import { SETTINGS_KEY } from './core.js';
+import { isAutoDedicatedGroup, populateGroupSelect } from './oracle-auto-state.js';
 import { inspectAutoDeck } from './oracle-auto.js';
 
-export function mountAutoOracleUI(dialog, getContext, controller) {
+export function mountAutoOracleUI(dialog, getContext, controller, setMasterEnabled) {
     const $ = selector => dialog.querySelector(selector);
     const toggle = $('#ari-auto-oracle-enabled'), form = $('#ari-auto-oracle-form');
     const startMode = $('#ari-auto-oracle-start-mode');
@@ -13,20 +14,16 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
     const scene = $('#ari-auto-oracle-scene');
     const triggerMode = $('#ari-auto-oracle-trigger-mode'), drawMode = $('#ari-auto-oracle-draw-mode');
     const threshold = $('#ari-auto-oracle-deck-threshold');
+    const result = $('#ari-auto-oracle-result');
     let metadata, groupList;
     function fillGroups(ctx, state) {
         const groups = ctx.extensionSettings[SETTINGS_KEY].groups ?? [];
-        const key = JSON.stringify([groups.map(group => [group.id, group.name]), state.appendTargetId, state.replaceTargetId]);
+        const key = JSON.stringify([groups.map(group => [group.id, group.name, isAutoDedicatedGroup(group, ctx)]), state.appendTargetId, state.replaceTargetId]);
         if (groupList === key) return;
         groupList = key;
-        const populate = (select, label, selected) => {
-            const options = [new Option(label, ''), ...groups.map(group => new Option(group.name, group.id))];
-            if (selected && !groups.some(group => group.id === selected)) options.push(new Option('原目标已删除，请重新选择', selected));
-            select.replaceChildren(...options);
-            select.value = selected ?? '';
-        };
-        populate(appendTarget, '跟随当前幕或场景（普通模式跟随选中组）', state.appendTargetId);
-        populate(replaceTarget, '当前聊天的专用自动组', state.replaceTargetId);
+        const missingLabel = '原目标已删除，请重新选择';
+        populateGroupSelect(appendTarget, groups, { ctx, leading: [['跟随当前幕或场景（普通模式跟随选中组）', '']], selected: state.appendTargetId, missingLabel });
+        populateGroupSelect(replaceTarget, groups, { ctx, leading: [['当前聊天的专用自动组', '']], selected: state.replaceTargetId, missingLabel });
     }
     function triggerFields() {
         const useDeck = triggerMode.value !== 'floor';
@@ -77,9 +74,8 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
         $('#ari-auto-oracle-progress').textContent = controller.busy ? `正在自动生成… ${progress}`
             : controller.pending ? `已达到生成条件，等待当前回复或神谕请求完成。${progress}`
                 : state.enabled ? progress : '关闭后不会自动调用神谕，已有配置仍保留可用。';
-        const last = $('#ari-auto-oracle-result');
-        last.textContent = state.lastResult ? `最近结果：${state.lastResult.message}` : '';
-        last.dataset.error = String(state.lastResult?.kind === 'error');
+        result.textContent = state.lastResult ? `最近结果：${state.lastResult.message}` : '';
+        result.dataset.error = String(state.lastResult?.kind === 'error');
         $('#ari-auto-oracle-master-note').hidden = ctx.extensionSettings[SETTINGS_KEY].enabled;
     }
     const read = () => {
@@ -89,32 +85,60 @@ export function mountAutoOracleUI(dialog, getContext, controller) {
         }
         if (!commandCount.reportValidity() || Number(commandCount.value) > Number(diceSides.value)) throw new Error('指令条数须为 1 到骰子面数的整数。');
         if (!ruleCount.reportValidity()) throw new Error('骰子数量须为 1 到 10 的整数。');
-        const deckThreshold = threshold.disabled ? controller.state().deckThreshold : Number(threshold.value);
+        const deckThreshold = Number(threshold.value);
         if (!threshold.disabled && !threshold.reportValidity()) throw new Error('补货阈值须为 0 到 99 的整数。');
         if (!threshold.disabled && deckThreshold >= Number(commandCount.value)) throw new Error('补货阈值必须小于每骰指令条数。');
         return { interval: count, prompt: prompt.value, commandCount: Number(commandCount.value), ruleCount: Number(ruleCount.value), diceSides: Number(diceSides.value), mapping: mapping.value, appendMode: appendMode.checked, triggerOnSceneChange: scene.checked,
             startMode: startMode.value, appendTargetId: appendTarget.value || null, replaceTargetId: replaceTarget.value || null,
             triggerMode: triggerMode.value, drawMode: drawMode.value, deckThreshold };
     };
-    const showError = error => {
-        $('#ari-auto-oracle-result').textContent = error.message;
-        $('#ari-auto-oracle-result').dataset.error = 'true';
-    };
+    function showError(error) {
+        groupList = undefined;
+        fill();
+        refresh();
+        result.textContent = error.message;
+        result.dataset.error = 'true';
+        result.scrollIntoView({ block: 'nearest' });
+    }
+    $('#ari-auto-oracle-enable-master').addEventListener('click', () => {
+        setMasterEnabled?.(true);
+        refresh();
+    });
     toggle.addEventListener('change', () => {
         try {
             if (toggle.checked) void controller.start(read());
             else controller.stop();
             refresh();
-        } catch (error) { refresh(); showError(error); }
+        } catch (error) { showError(error); }
     });
     form.addEventListener('submit', event => event.preventDefault());
-    const update = () => {
+    const update = event => {
         if (!getContext().chat?.length) return;
-        try { controller.update(read()); refresh(); } catch (error) { showError(error); }
+        const adjustments = [];
+        const field = event?.currentTarget;
+        if (field === diceSides && Number(commandCount.value) > Number(diceSides.value)) {
+            commandCount.value = diceSides.value;
+            adjustments.push(`每骰指令条数已调为 ${commandCount.value} 条`);
+        }
+        const count = Number(commandCount.value);
+        const affectsThreshold = field === commandCount || field === diceSides || field === triggerMode;
+        if (!threshold.disabled && affectsThreshold && Number.isSafeInteger(count) && count > 0 && Number(threshold.value) >= count) {
+            threshold.value = Math.max(0, count - 1);
+            adjustments.push(`补货阈值已调为 ${threshold.value} 张`);
+        }
+        try {
+            controller.update(read());
+            refresh();
+            if (adjustments.length) {
+                result.textContent = adjustments.join('，') + '。';
+                result.dataset.error = 'false';
+                result.scrollIntoView({ block: 'nearest' });
+            }
+        } catch (error) { showError(error); }
     };
     for (const field of [startMode, appendTarget, replaceTarget, appendMode]) field.addEventListener('change', update);
     scene.addEventListener('change', update);
-    triggerMode.addEventListener('change', () => { triggerFields(); update(); });
+    triggerMode.addEventListener('change', event => { triggerFields(); update(event); });
     drawMode.addEventListener('change', update);
     threshold.addEventListener('change', update);
     interval.addEventListener('change', update);

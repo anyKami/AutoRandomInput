@@ -3,6 +3,8 @@ import test from 'node:test';
 import { SETTINGS_KEY, createGroup, normalizeSettings } from '../core.js';
 import { SKILL_GROUPS_KEY } from '../skill-groups.js';
 import { NARRATIVE_KEY, normalizeNarrativeConfig } from '../narrative.js';
+import { AUTO_ORACLE_KEY, autoOracleOwner, autoScene } from '../oracle-auto-state.js';
+import { createArcFromTemplate } from '../story-arc.js';
 import { mountConfigTransferUI } from '../config-transfer-ui.js';
 
 function fixture(t) {
@@ -44,7 +46,7 @@ function fixture(t) {
     const otherLong = createGroup('B 长期组'), otherScene = createGroup('B 场景组');
     store.groups = [manual, long, scene, otherLong, otherScene]; store.activeGroupId = manual.id;
     const ctx = { chat: [{ is_user: true, mes: '当前聊天' }], chatId: 'A', characterId: 0,
-        chatMetadata: { integrity: 'chat-A', [NARRATIVE_KEY]: normalizeNarrativeConfig({ enabled: true, longGroupId: long.id, sceneGroupId: scene.id }) },
+        chatMetadata: { integrity: 'chat-A', [NARRATIVE_KEY]: normalizeNarrativeConfig({ enabled: true, longGroupId: long.id, sceneGroupId: scene.id, sceneGroupRevision: 'initial' }) },
         extensionSettings: { [SETTINGS_KEY]: store, [SKILL_GROUPS_KEY]: { groups: [] } } };
     mountConfigTransferUI(dialog, () => ctx, () => {});
     return { ctx, store, manual, long, scene, otherLong, otherScene, node, downloads,
@@ -62,11 +64,39 @@ test('current narrative export contains its bound layers and explains the export
     assert.deepEqual((await h.downloaded()).randomGroups.map(group => group.name), ['A 长期组', 'A 场景组']);
 });
 
+test('current export includes a chat-owned automatic group as its sole binding', async t => {
+    const h = fixture(t), config = h.ctx.chatMetadata[NARRATIVE_KEY];
+    config.longGroupId = config.sceneGroupId = null;
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY] = { ownerKey: autoOracleOwner(h.ctx), groupId: h.otherLong.id,
+        ownedGroupId: h.otherLong.id, dedicatedScope: autoScene(h.ctx, config).scope };
+    await h.open(); await h.exportCurrent();
+    assert.equal(h.downloads.length, 1);
+    assert.deepEqual((await h.downloaded()).randomGroups.map(g => g.name), [h.otherLong.name]);
+});
+
+test('current export includes the current beat group alone and deduplicates its manual binding', async t => {
+    const h = fixture(t), config = h.ctx.chatMetadata[NARRATIVE_KEY];
+    config.arcEnabled = true;
+    config.arc = createArcFromTemplate('three_act');
+    config.arcStartIndex = 1;
+    config.arc.beats[0].sceneGroupId = h.manual.id;
+    config.arc.beats[1].sceneGroupId = h.otherScene.id;
+    config.longGroupId = config.sceneGroupId = null;
+    await h.open(); await h.exportCurrent();
+    assert.equal(h.downloads.length, 1);
+    assert.deepEqual((await h.downloaded()).randomGroups.map(g => g.name), [h.otherScene.name]);
+    await h.open();
+    config.sceneGroupId = h.scene.id;
+    config.longGroupId = h.otherScene.id;
+    await h.open(); await h.exportCurrent();
+    assert.deepEqual((await h.downloaded()).randomGroups.map(g => g.name).sort(), [h.scene.name, h.otherScene.name].sort());
+});
+
 test('switching chats cannot export the new narrative bindings under an old open panel', async t => {
     const h = fixture(t); await h.open();
     h.ctx.chatId = 'B';
     h.ctx.chatMetadata = { integrity: 'chat-B', [NARRATIVE_KEY]: normalizeNarrativeConfig({ enabled: true,
-        longGroupId: h.otherLong.id, sceneGroupId: h.otherScene.id }) };
+        longGroupId: h.otherLong.id, sceneGroupId: h.otherScene.id, sceneGroupRevision: 'initial' }) };
     await h.exportCurrent();
     assert.equal(h.downloads.length, 0);
     assert.match(h.status(), /重新打开/);

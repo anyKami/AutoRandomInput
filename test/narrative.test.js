@@ -4,7 +4,7 @@ import { SETTINGS_KEY } from '../core.js';
 import { parseConfigFile, serializeConfigFile } from '../config-transfer.js';
 import {
     NARRATIVE_KEY, checkConditions, foldNarrative, normalizeNarrativeConfig, prepareNarrativeTurn,
-    summarizeThreads, validateNarrativeReport,
+    effectiveNarrativeGroups, hasNarrativeSceneChanged, isRollHit, refreshNarrativeScene, rollOutcomeText, summarizeThreads, validateNarrativeReport,
 } from '../narrative.js';
 
 const rule = (id, commands, metadata, diceSides = 1) => ({
@@ -18,6 +18,64 @@ const cfg = (extra = {}) => normalizeNarrativeConfig({
     sceneRevision: 'market', sceneGroupRevision: 'market', ...extra,
 });
 const chosen = result => result.rolls.filter(roll => result.narrative.candidates.includes(roll.candidateId));
+
+test('initial scene readings preserve bindings, and only a later valid change expires the scene group', () => {
+    const ctx = { chatMetadata: {} };
+    const config = cfg({ scenePath: 'stat_data.place' });
+    const lists = settings(group('long', []), group('scene', []));
+    const read = place => refreshNarrativeScene(ctx, config, { stat_data: { place } });
+    const active = () => effectiveNarrativeGroups(lists, config).map(item => item.id);
+    for (const unavailable of [null, undefined]) {
+        assert.equal(hasNarrativeSceneChanged(unavailable, '市集'), false);
+        read(unavailable);
+        assert.equal(ctx.chatMetadata[NARRATIVE_KEY], undefined);
+    }
+    read('市集');
+    assert.equal(ctx.chatMetadata[NARRATIVE_KEY].sceneValue, '市集');
+    assert.equal(config.sceneRevision, 'market');
+    assert.deepEqual(active(), ['long', 'scene']);
+    config.scenePath = 'stat_data.location';
+    config.sceneValue = null;
+    const readLocation = location => refreshNarrativeScene(ctx, config, { stat_data: { location } });
+    readLocation(0);
+    readLocation(null);
+    assert.equal(config.sceneValue, 0);
+    assert.equal(config.sceneRevision, 'market');
+    assert.deepEqual(active(), ['long', 'scene']);
+    readLocation(1);
+    assert.notEqual(config.sceneRevision, 'market');
+    assert.deepEqual(active(), ['long']);
+    const newRevision = config.sceneRevision;
+    readLocation(1);
+    assert.equal(config.sceneRevision, newRevision);
+});
+
+test('recent hits belong to the rolled group and retain the reasons for rejected narrative candidates', () => {
+    const record = { groupId: 'long', narrative: {} };
+    for (const groupId of ['scene', 'automatic', 'beat']) {
+        for (const reason of ['selected', 'persistent']) {
+            const roll = { groupId, reason, skipped: false };
+            assert.equal(isRollHit(record, roll, groupId), true);
+            assert.equal(isRollHit(record, roll, 'long'), false);
+        }
+    }
+    const outcomes = { budget: '预算不足', conditions: '条件不满足或 MVU 未就绪', muted: '主题已屏蔽', blocked_topic: '主题已屏蔽',
+        cooldown: '主题冷却中', duplicate_topic: '本轮主题重复', duplicate_thread: '本轮剧情线重复' };
+    for (const [reason, label] of Object.entries(outcomes)) {
+        const roll = { reason, skipped: false };
+        assert.equal(isRollHit(record, roll, 'long'), false);
+        assert.equal(rollOutcomeText(record, roll), label);
+    }
+    const selected = { reason: 'selected' };
+    assert.equal(isRollHit(record, selected, 'long'), true);
+    const suppressed = { ...record, narrative: { injected: false } };
+    assert.equal(isRollHit(suppressed, selected, 'long'), false);
+    assert.equal(rollOutcomeText(suppressed, selected), '已入选，发送时未注入');
+    const plain = { groupId: 'long' };
+    assert.equal(isRollHit(plain, { result: 2 }, 'long'), true);
+    assert.equal(rollOutcomeText(plain, { result: 2 }), '命中第 2 条');
+    assert.equal(isRollHit(plain, { skipped: true }, 'long'), false);
+});
 
 test('skill conditions match local outcomes, optional exact names and explicitly included passive checks', () => {
     const context = { ready: false, skills: { results: [

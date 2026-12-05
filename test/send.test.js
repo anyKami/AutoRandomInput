@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SETTINGS_KEY, activeGroup, createRule, normalizeSettings, processMessage } from '../core.js';
 import { installSendHooks } from '../send.js';
-import { AUTO_ORACLE_KEY, autoOracleOwner } from '../oracle-auto-state.js';
+import { NARRATIVE_KEY, normalizeNarrativeConfig } from '../narrative.js';
+import { AUTO_ORACLE_KEY, autoOracleOwner, autoScene } from '../oracle-auto-state.js';
 
 const user = mes => ({ is_user: true, is_system: false, mes, extra: {} });
 
@@ -100,6 +101,37 @@ test('a chat automatic group reaches the prepared input and saved roll without c
     const message = await h.commit();
     assert.equal(message.extra[SETTINGS_KEY].groupId, group.id);
     assert.equal(h.settings.activeGroupId, manualId);
+});
+
+for (const appendMode of [false, true]) test(`first MVU reading keeps the scene and ${appendMode ? 'appended rules' : 'dedicated group'} through send`, async t => {
+    const h = host();
+    const scene = activeGroup(h.settings);
+    const makeRule = name => createRule(name, { diceSides: 1, commands: [name] });
+    scene.rules = [makeRule('场景指令')];
+    const autoRule = makeRule('自动指令');
+    h.ctx.chat.push({ mes: '开场白', extra: {} });
+    const config = normalizeNarrativeConfig({ enabled: true, scenePath: 'stat_data.place', sceneGroupId: scene.id,
+        sceneRevision: 'bound', sceneGroupRevision: 'bound', eventBudget: null });
+    const automatic = appendMode ? { appendMode, appendGroupId: scene.id, appendRules: [autoRule], appendSceneRevision: 'bound' }
+        : { useGroup: true, groupId: 'auto', dedicatedScope: autoScene(h.ctx, config).scope };
+    if (!appendMode) h.settings.groups.push({ id: 'auto', name: '自动', rules: [autoRule] });
+    h.ctx.chatMetadata = { [NARRATIVE_KEY]: config, [AUTO_ORACLE_KEY]: { ...automatic, ownerKey: autoOracleOwner(h.ctx) } };
+    let place = '市集';
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'Mvu');
+    Object.defineProperty(globalThis, 'Mvu', { configurable: true, value: { getMvuData: () => ({ stat_data: { place } }) } });
+    t.after(() => original ? Object.defineProperty(globalThis, 'Mvu', original) : delete globalThis.Mvu);
+    await h.install();
+    await h.before();
+    const first = (await h.commit()).extra[SETTINGS_KEY];
+    assert.equal(first.narrative.snapshot.sceneValue, '市集');
+    assert.equal(first.narrative.sceneRevision, 'bound');
+    assert.deepEqual(first.rolls.map(roll => roll.command), ['场景指令', '自动指令']);
+    assert.equal(first.narrative.injected, true);
+    place = '城门';
+    const next = (await h.commit('继续')).extra[SETTINGS_KEY];
+    assert.equal(next.narrative.snapshot.sceneValue, '城门');
+    assert.notEqual(next.narrative.sceneRevision, 'bound');
+    assert.deepEqual(next.rolls, []);
 });
 
 test('narrative sends only candidate text to chat and reuses its system prompt across grouped replies and replacement generations', async t => {

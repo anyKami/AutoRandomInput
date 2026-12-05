@@ -92,6 +92,132 @@ for (const enable of [false, true]) test(`arc preview edits, validates, and appl
     assert.equal($('oracle-panel').hidden, true);
     assert.equal($('narrative-panel').hidden, false);
 });
+for (const version of [1, 2]) test(`random preview resizes command and metadata slots before editing the last face (v${version})`, async t => {
+    const { $ } = setup(t);
+    $('generate-random').click();
+    $('oracle-generate').click();
+    await new Promise(setImmediate);
+    const json = $('oracle-json');
+    const draft = JSON.parse(json.value);
+    draft.formatVersion = version;
+    const metadata = { topic: 'clue' };
+    Object.assign(draft.randomGroups[0].rules[0], { diceSides: 6, commands: ['首项'], commandMetadata: [metadata] });
+    json.value = JSON.stringify(draft);
+    json.dispatchEvent(new Event('input'));
+    const field = label => $('oracle-preview').find(node => node.children[0]?.textContent === label).children[1];
+    const edit = (label, value, type) => {
+        const control = field(label);
+        control.value = value;
+        control.dispatchEvent(new Event(type));
+    };
+    const rule = () => JSON.parse(json.value).randomGroups[0].rules[0];
+    edit('骰点 6', '第六项', 'input');
+    assert.deepEqual(rule().commands, ['首项', '', '', '', '', '第六项']);
+    edit('骰型', '10', 'change');
+    assert.deepEqual(rule().commands, ['首项', '', '', '', '', '第六项', '', '', '', '']);
+    assert.deepEqual(rule().commandMetadata, [metadata, ...Array(9).fill(null)]);
+    edit('骰点 10', '末项', 'input');
+    assert.deepEqual(rule().commands, ['首项', '', '', '', '', '第六项', '', '', '', '末项']);
+    json.dispatchEvent(new Event('input'));
+    assert.equal($('oracle-apply').disabled, false, $('oracle-validation').textContent);
+    edit('骰型', '100', 'change');
+    assert.equal(rule().commands.length, 10);
+    assert.equal($('oracle-apply').disabled, false, $('oracle-validation').textContent);
+    edit('骰型', '2', 'change');
+    assert.deepEqual(rule().commands, ['首项', '']);
+    assert.deepEqual(rule().commandMetadata, [metadata, null]);
+});
+test('arc preview repairs conflicting topic arrays in place and uses the chat-owned group', async t => {
+    const {ctx, $, ui} = setup(t);
+    const groups = ctx.extensionSettings[SETTINGS_KEY].groups;
+    groups.push({ id: 'owned', name: '改名后的自动组', rules: [] });
+    ctx.chatMetadata.auto_random_input_auto_oracle = { ownedGroupId: 'owned' };
+    ui.openArc();
+    $('oracle-generate').click();
+    await new Promise(setImmediate);
+    const json = $('oracle-json');
+    const value = JSON.parse(json.value);
+    const source = value.arc.beats[0];
+    Object.assign(source, { preferTopics: ['clue', 'daily', 'clue'], reduceTopics: ['clue'], sceneGroupId: 'owned' });
+    json.value = JSON.stringify(value);
+    json.dispatchEvent(new Event('input'));
+    const preview = $('oracle-preview');
+    const scene = preview.find(node => node.attrs['aria-label'] === '本幕场景组');
+    assert.deepEqual(scene.children.slice(1).map(group => group.label), ['手动配置组', '聊天自动专用组']);
+    assert.equal(scene.value, 'owned');
+    const clue = preview.find(node => node.dataset.topic === 'clue');
+    assert.equal(clue.dataset.state, 'prefer');
+    assert.equal($('oracle-apply').disabled, true);
+    clue.focus();
+    clue.click();
+    let beat = JSON.parse(json.value).arc.beats[0];
+    assert.equal(document.activeElement, clue);
+    assert.equal(preview.find(node => node.dataset.topic === 'clue'), clue);
+    assert.equal(clue.dataset.state, 'reduce');
+    assert.deepEqual(beat.preferTopics, ['daily']);
+    assert.deepEqual(beat.reduceTopics, ['clue']);
+    assert.equal($('oracle-apply').disabled, false);
+
+    Object.assign(source, { preferTopics: null, reduceTopics: 'malformed' });
+    json.value = JSON.stringify(value);
+    json.dispatchEvent(new Event('input'));
+    const freshClue = preview.find(node => node.dataset.topic === 'clue');
+    assert.equal(freshClue.dataset.state, 'neutral');
+    freshClue.click();
+    beat = JSON.parse(json.value).arc.beats[0];
+    assert.deepEqual(beat.preferTopics, ['clue']);
+    assert.deepEqual(beat.reduceTopics, []);
+    assert.equal($('oracle-apply').disabled, false);
+});
+
+test('random draft JSON refreshes deck, face and range badges and keeps malformed metadata editable', async t => {
+    const { $ } = setup(t);
+    $('generate-random').click();
+    $('oracle-generate').click();
+    await new Promise(setImmediate);
+    const json = $('oracle-json'), preview = $('oracle-preview');
+    const draft = JSON.parse(json.value);
+    draft.formatVersion = 2;
+    const group = draft.randomGroups[0];
+    const metadata = { topic: 'clue', once: true, persistent: true, conditions: [{ type: 'skill', outcome: 'critical_failure', skillName: '潜行' }] };
+    group.rules = [
+        { name: '常驻', diceSides: 1, commands: ['线索'], commandMetadata: [metadata] },
+        { name: '普通', diceSides: 20, commands: [''], commandMetadata: [null, { topic: 'daily', persistent: true }] },
+        { name: '范围', diceSides: 100, drawMode: 'deck', ranges: [{ range: '1-8', command: '调查', metadata: {
+            effect: 'detail', persistent: true, conditions: [{ type: 'stat', path: 'stat_data.场景.警戒度', op: 'eq', value: 1 }],
+        } }] },
+    ];
+    const redraw = () => { json.value = JSON.stringify(draft); json.dispatchEvent(new Event('input')); };
+    const box = i => preview.children[0].children.find(node => node.children[0]?.textContent === '骰子指令 ' + i);
+    const afterFace = (rule, face) => {
+        const index = rule.children.findIndex(node => node.children[0]?.textContent === '骰点 ' + face);
+        assert.notEqual(index, -1);
+        return rule.children[index + 1];
+    };
+    const pills = node => {
+        assert.equal(node.className, 'ari-meta-badges');
+        assert.equal(node.attrs['aria-label'], '指令元数据摘要');
+        return node.children.map(pill => [pill.attrs['data-kind'], pill.textContent]);
+    };
+    redraw();
+    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '线索'], ['once', '一次性'], ['persistent', '常驻'], ['condition', '技能：潜行·大失败']]);
+    assert.notEqual(afterFace(box(2), 1).className, 'ari-meta-badges');
+    assert.deepEqual(pills(afterFace(box(2), 2)), [['topic', '日常']]);
+    assert.equal(box(3).children[0].children[0].textContent, '牌库模式');
+    const range = () => box(3).find(node => node.className === 'ari-oracle-range');
+    assert.deepEqual(pills(range().children.at(-1)), [['effect', '氛围描写'], ['condition', 'MVU：警戒度']]);
+    metadata.topic = 'callback';
+    metadata.conditions = [null, 'invalid', { type: 'skill', outcome: { toString: null } }];
+    group.rules[1].commandMetadata = 'unfinished';
+    group.rules[2].drawMode = 'random';
+    group.rules[2].ranges[0].metadata = { topic: { toString: null }, conditions: { type: 'thread' } };
+    redraw();
+    assert.deepEqual(pills(afterFace(box(1), 1)), [['topic', '旧事回访'], ['once', '一次性'], ['persistent', '常驻'], ['condition', '技能条件']]);
+    assert.notEqual(afterFace(box(2), 2).className, 'ari-meta-badges');
+    assert.equal(range().find(node => node.className === 'ari-meta-badges'), undefined);
+    assert.equal(box(3).children[0].children.length, 0);
+});
+
 test('repair an unparseable reply in place, preserving half-typed JSON and allowing removal from a long arc', async t => {
     const {ctx, $, handlers, ui, nodes} = setup(t);
     const editor = $('oracle-preview');

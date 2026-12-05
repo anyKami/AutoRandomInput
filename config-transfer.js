@@ -72,6 +72,7 @@ function randomGroup(group, index) {
     const name = nameOf(group.name, path);
     const rules = arrayOf(group.rules, `“${name}”的 rules`);
     requireValue(rules.length > 0, `“${name}”`, '至少需要一套骰子指令。');
+    // Only the name and dice travel with a group. Chat ownership stays local.
     return { name, rules: rules.map((rule, slot) => {
         const location = `“${name}”第 ${slot + 1} 套指令`;
         requireValue(isObject(rule), location, '须为对象。');
@@ -81,7 +82,9 @@ function randomGroup(group, index) {
         requireValue(rule.drawMode === undefined || ['dice', 'deck'].includes(rule.drawMode), location, 'drawMode 须为 dice 或 deck。');
         const commands = arrayOf(rule.commands, `${location}的 commands`, true);
         requireValue(commands.length <= MAX_COMMANDS, location, `commands 最多 ${MAX_COMMANDS} 条。`);
-        commands.forEach((command, i) => requireValue(typeof command === 'string', `${location}命令 ${i + 1}`, '须为文字，可留空。'));
+        for (let i = 0; i < commands.length; i++) {
+            requireValue(typeof commands[i] === 'string', `${location}命令 ${i + 1}`, '须为文字，可留空。');
+        }
         const ranges = arrayOf(rule.ranges, `${location}的 ranges`, true).map((row, i) => {
             requireValue(isObject(row) && typeof row.range === 'string' && typeof row.command === 'string',
                 `${location}范围 ${i + 1}`, 'range 和 command 均须为文字。');

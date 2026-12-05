@@ -172,20 +172,54 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         ctx.extensionSettings[SETTINGS_KEY] = normalizeSettings();
         document.getElementById('preview-chat').replaceChildren();
         query('#ari-menu-button').click();
+        const firstCard = query('.ari-command-card');
+        const metadata = firstCard.querySelector('.ari-meta-summary');
+        check('默认指令设置保持空摘要', metadata.children.length === 0 && firstCard.querySelector('.ari-once-badge').hidden);
+        set('.ari-command-card [aria-label="主题"]','conflict');
+        check('折叠时可见主题摘要', !firstCard.querySelector('details').open && metadata.querySelector('[data-kind="topic"]').textContent === '冲突');
+        set('.ari-command-card [aria-label="主题"]','general');
         set('#ari-draw-mode','deck');
         check('牌库编辑器显示剩余牌数与洗牌入口', !query('#ari-deck-status').hidden && !query('#ari-shuffle').hidden);
         set('#ari-draw-mode','dice');
         query('#ari-tab-skills').click();
+        check('技能页可直接操作顶栏总开关', query('#ari-enabled').closest('label').getClientRects().length > 0);
         check('技能页包含被动暗骰设置和历史', !!query('#ari-passive-difficulty') && !!query('#ari-passive-result'));
         query('#ari-tab-narrative').click();
         const storyButton = text => [...query('#ari-narrative-panel').querySelectorAll('button')].find(b => b.textContent === text);
-        storyButton('📜 导出冒险大事记').click();
+        storyButton('\u{1F4DC} 导出冒险大事记').click();
         check('大事记空分支可预览并选择导出格式', query('.ari-chronicle-preview').readOnly && !!storyButton('下载 .md 文件'));
         storyButton('返回剧情').click(); storyButton('剧情设置').click();
-        check('剧情设置包含动态张力', !!query('[aria-label^="启用动态张力曲线"]'));
+        const pacing = query('[aria-label^="启用动态张力曲线"]');
+        check('剧情设置包含动态张力', !!pacing);
+        for (const theme of Object.keys(THEMES)) {
+            set('#ari-theme', theme);
+            const box = pacing.getBoundingClientRect(), row = pacing.closest('label').getBoundingClientRect();
+            check(theme + ' 主题的剧情复选框紧凑且整行可点', box.width >= 16 && box.width <= 24 && box.width === box.height && row.height >= 44);
+        }
+        set('[aria-label^="启用动态张力曲线"]', true);
+        storyButton('开启剧情增强').click();
+        query('#ari-tab-random').click();
+        check('剧情增强开启时提示本页仅编辑配置组', !query('#ari-narrative-routing-note').hidden);
+        query('#ari-tab-narrative').click();
+        storyButton('返回剧情').click();
+        const enableStory = [...query('#ari-narrative-panel').querySelectorAll('label')].find(label => label.textContent === '启用剧情增强');
+        enableStory.querySelector('input').click();
+        query('#ari-tab-random').click();
+        check('剧情增强关闭时收起调度提示', query('#ari-narrative-routing-note').hidden);
+        query('#ari-tab-narrative').click();
+        storyButton('剧情设置').click();
         set('[aria-label="内置弧线模板"]','mystery');
         storyButton('载入选中模板').click();
         check('推理模板载入五幕，支持编辑和神谕定制', query('#ari-narrative-panel').querySelectorAll('.ari-arc-beat').length === 5 && !!storyButton('✦ 神谕定制专属弧线'));
+        const topics = query('.ari-arc-beat .ari-topic-chips');
+        const chip = topics.querySelector('[data-state="neutral"]');
+        const arcEditor = topics.closest('details');
+        arcEditor.open = true;
+        chip.focus();
+        for (const state of ['prefer', 'reduce', 'neutral']) {
+            chip.click();
+            check('主题胶囊切换到 ' + state, chip.dataset.state === state && document.activeElement === chip && topics.contains(chip));
+        }
         query('#ari-tab-settings').click();
         check('没有聊天时无法单次生成', query('#ari-auto-oracle-regenerate').disabled);
         query('#ari-tab-random').click();
@@ -234,6 +268,12 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         set('#ari-auto-oracle-enabled',false);
         set('#ari-auto-oracle-trigger-mode','floor');
         query('#ari-tab-skills').click();
+        const passiveStatus = query('#ari-passive-summary-status');
+        set('#ari-passive-chance', '65');
+        set('#ari-passive-enabled', true);
+        check('折叠时被动暗骰显示触发概率', !passiveStatus.closest('details').open && passiveStatus.textContent === '已开启 · 65%');
+        set('#ari-passive-enabled', false);
+        check('关闭被动暗骰后摘要同步更新', passiveStatus.textContent === '已关闭');
         set('#ari-skills-show-mechanics', true);
         check('技能页可为当前聊天开启明骰叙事', ctx.chatMetadata.auto_random_input_narrative?.showMechanics === true);
         set('#ari-skills-show-mechanics', false);
@@ -285,6 +325,15 @@ document.getElementById('run-ui-tests').addEventListener('click', async () => {
         const recalled = ctx.chat.at(-1);
         check('召回读取前已追加完整的自动肘击内容', secondSample.rules[0].commands[0].split('\n').every(line => query('#preview-recall-input').textContent.includes(line)));
         check('最终消息先放本轮指令，再放召回结果，正文不含 ARI 标记', recalled.mes.indexOf('本轮指令') >= 0 && recalled.mes.indexOf('本轮指令') < recalled.mes.indexOf('</本轮用户输入>') && recalled.mes.indexOf('</本轮用户输入>') < recalled.mes.indexOf('<recall>') && !recalled.mes.includes('<!--'));
+        const groups = ctx.extensionSettings[SETTINGS_KEY].groups;
+        check('只有手动组时选项平铺', !query('#ari-group optgroup'));
+        const generated = createGroup('预览中的专用组');
+        generated.autoGenerated = true;
+        groups.push(generated);
+        query('#ari-menu-button').click();
+        const categories = [...query('#ari-group').querySelectorAll('optgroup')];
+        check('手动组和聊天专用组分开显示', categories.map(group => group.label).join('/') === '手动配置组/聊天自动专用组'
+            && categories[1].querySelector('option').value === generated.id && query('#ari-group').value === secondSample.id);
         output.textContent += '\n全部界面检查通过。';
     } catch (error) { output.textContent += `FAIL ${error.message}\n${error.stack}`; }
     finally {

@@ -21,6 +21,7 @@
     <button id="ari-tab-settings" type="button" role="tab" aria-selected="false" aria-controls="ari-settings-panel" tabindex="-1">设置</button>
   </nav>
   <div id="ari-random-panel" class="ari-layout" role="tabpanel" aria-labelledby="ari-tab-random">
+    <p id="ari-narrative-routing-note" class="ari-story-notice" hidden>当前聊天已启用剧情增强，发送时由「剧情增强」调度指令组。本页切换配置组仅用于查看和编辑。</p>
     <aside class="ari-sidebar" aria-label="随机配置">
       <button id="ari-generate-random" type="button" class="ari-primary ari-generate-entry">✦ 神谕生成</button>
       <section class="ari-group-section">
@@ -108,8 +109,6 @@
         </div>
         <p id="ari-skill-template-note" class="ari-skill-note"></p>
         <p id="ari-skill-group-status" class="ari-skill-note" role="status"></p>
-        <p class="ari-skill-note">配置组可跨聊天复用。编辑只自动保存当前聊天，点击「保存到组」更新模板。切换或重新载入会替换当前技能表。</p>
-        <p class="ari-skill-note">样板默认 d20，每项加值 +3；默认总预算为技能数 × 3。可自由增删修改。</p>
         <form id="ari-skill-group-form" class="ari-skill-group-form" hidden>
           <label id="ari-skill-group-form-label" for="ari-skill-group-name">技能配置组名称</label>
           <input id="ari-skill-group-name" type="text" maxlength="60" autocomplete="off">
@@ -127,10 +126,15 @@
       </div>
       <p id="ari-skills-difficulty-note" class="ari-skill-note"></p>
       <label class="ari-toggle"><input id="ari-skills-criticals" type="checkbox" checked><span class="ari-switch"></span><span>自然极值强制成败（默认开启）</span></label>
-      <label class="ari-toggle"><input id="ari-skills-show-mechanics" type="checkbox"><span class="ari-switch"></span><span>允许在正文展示骰点、DC 和幕次（当前聊天）</span></label>
-      <p class="ari-skill-note">自然1强制大失败、自然最大点强制大成功。AI 按普通标准提供原始 DC；插件本地换算难度。实际行动是否采用仍由 AI 回报，不强迫玩家执行预定行动。</p>
+      <label class="ari-toggle"><input id="ari-skills-show-mechanics" type="checkbox"><span class="ari-switch"></span><span>允许正文公开骰点、DC、故事线与幕次术语（当前聊天，与剧情设置同步）</span></label>
+      <details class="ari-skill-help-details">
+        <summary>规则与样板说明</summary>
+        <p class="ari-skill-note">配置组可跨聊天复用。编辑只自动保存当前聊天，点击「保存到组」更新模板。切换或重新载入会替换当前技能表。</p>
+        <p class="ari-skill-note">样板默认 d20，每项加值 +3；默认总预算为技能数 × 3。可自由增删修改。</p>
+        <p class="ari-skill-note">自然1强制大失败、自然最大点强制大成功。AI 按普通标准提供原始 DC；插件本地换算难度。实际行动是否采用仍由 AI 回报，不强迫玩家执行预定行动。</p>
+      </details>
       <details class="ari-group-section">
-        <summary>被动暗骰（内心小剧场）</summary>
+        <summary>被动暗骰（内心小剧场） <span id="ari-passive-summary-status" class="ari-meta-pill" role="status">已关闭</span></summary>
         <p class="ari-skill-note">新用户轮有机会触发一次本地暗骰。通过时，主角可以察觉细节或闪过一句内心独白。可独立使用，无需 MVU。</p>
         <label class="ari-toggle"><input id="ari-passive-enabled" type="checkbox"><span class="ari-switch"></span><span>启用被动暗骰</span></label>
         <div class="ari-skill-options">
@@ -204,7 +208,7 @@
         <p class="ari-skill-note">生成会调用一次故事神谕，沿用神谕的资料来源和超时设置。已生成的内容在关闭后仍可使用。</p>
         <button id="ari-auto-oracle-regenerate" type="button">手动生成一次</button>
       </form>
-      <p id="ari-auto-oracle-master-note" class="ari-skill-note">随机指令总开关关闭：仍会生成配置，发送时不会追加指令。如需使用，请在随机指令页开启总开关。</p>
+      <p id="ari-auto-oracle-master-note" class="ari-skill-note">随机指令总开关已关闭。自动生成仍可运行，开启后才会在发送时追加指令。 <button type="button" id="ari-auto-oracle-enable-master">立即开启</button></p>
       <p id="ari-auto-oracle-progress" class="ari-skill-note" role="status" aria-live="polite"></p>
       <p id="ari-auto-oracle-result" class="ari-skill-note" role="status"></p>
     </section>

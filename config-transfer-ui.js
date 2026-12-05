@@ -1,9 +1,9 @@
 import { activeGroup, SETTINGS_KEY } from './core.js';
-import { autoOracleOwner, effectiveRandomSettings } from './oracle-auto-state.js';
+import { autoOracleOwner, autoOracleState, autoScene, composeAutoSettings } from './oracle-auto-state.js';
 import { SKILL_GROUPS_KEY } from './skill-groups.js';
 import { SKILL_SETTINGS_KEY } from './skills.js';
 import { importConfigBundle, parseConfigFile, previewConfigImport, serializeConfigFile } from './config-transfer.js';
-import { narrativeConfig } from './narrative.js';
+import { effectiveNarrativeGroups, narrativeConfig } from './narrative.js';
 
 function downloadFile(text, name) {
     const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
@@ -29,11 +29,22 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
 
     const randomSource = ctx => {
         const config = narrativeConfig(ctx);
-        const group = activeGroup(effectiveRandomSettings(ctx));
-        return { config, group,
-            key: config.enabled ? JSON.stringify(['narrative', autoOracleOwner(ctx), config.longGroupId, config.sceneGroupId])
-                : JSON.stringify(['random', group.id]),
-            metadata: config.enabled ? ctx.chatMetadata : null };
+        const scene = autoScene(ctx, config);
+        const settings = composeAutoSettings(ctx, autoOracleState(ctx), config, scene);
+        const group = activeGroup(settings);
+        if (!config.enabled) return { config, group, key: JSON.stringify(['random', group.id]), metadata: null };
+
+        // A paused master switch still permits backup. Keep the valid manual scene
+        // binding as well as the current beat's override when they differ.
+        const exportSettings = { ...settings, enabled: true };
+        const groups = effectiveNarrativeGroups(exportSettings, config);
+        if (scene.beat?.sceneGroupId) {
+            for (const bound of effectiveNarrativeGroups(exportSettings, config, scene.beat)) {
+                if (!groups.includes(bound)) groups.push(bound);
+            }
+        }
+        return { config, group, groups, metadata: ctx.chatMetadata,
+            key: JSON.stringify(['narrative', autoOracleOwner(ctx), config.longGroupId, config.sceneGroupId, groups.map(item => item.id)]) };
     };
 
     function status(message = '', error = false) {
@@ -81,7 +92,7 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
         $('#ari-export-current').disabled = !canExport;
         $('#ari-export-current-note').textContent = !canExport ? '请先打开一个聊天，再导出当前技能配置。'
             : sourceTab === 'skills' ? '导出当前聊天正在编辑的技能表，包含尚未保存到组的修改；不会更新组库。'
-                : source.config.enabled ? '导出当前聊天绑定的平时与场景随机指令组；文件名不会改变各配置组名称。'
+                : source.config.enabled ? '导出当前聊天绑定的平时组、有效场景组、自动专用组和当前幕专属组，重复的组只导出一次。'
                     : '导出当前随机指令组，包含隐藏命令、范围表和每套骰子的开关。';
         resetImport(); renderLibrary(); status();
         $('.ari-tabs').hidden = true;
@@ -128,8 +139,7 @@ export function mountConfigTransferUI(dialog, getContext, onImport) {
                 throw new Error('当前聊天或配置已切换，请重新打开导入 / 导出面板。');
             const { group, config } = source;
             if (config.enabled) {
-                const groups = [config.longGroupId, config.sceneGroupId].filter((id, i, ids) => id && ids.indexOf(id) === i)
-                    .map(id => effectiveRandomSettings(ctx).groups.find(item => item.id === id)).filter(Boolean);
+                const groups = source.groups;
                 if (!groups.length) throw new Error('当前剧情没有可导出的绑定组。');
                 text = serializeConfigFile(groups);
             } else text = serializeConfigFile([{ ...group, name }]);

@@ -5,13 +5,14 @@ import { SETTINGS_KEY } from '../core.js';
 import { SKILL_GROUPS_KEY } from '../skill-groups.js';
 import { normalizeSkillSettings } from '../skills.js';
 
-test('skill notes and passive results follow the selected user swipe including an empty one', t => {
+function skillFixture(t) {
     class Element extends EventTarget {
         dataset = {};
         children = [];
         replaceChildren(...nodes) { this.children = nodes; }
         append(...nodes) { this.children.push(...nodes); }
         querySelectorAll() { return []; }
+        reportValidity() { return true; }
     }
     globalThis.document = { createElement: () => new Element() };
     globalThis.Option = class {};
@@ -31,6 +32,29 @@ test('skill notes and passive results follow the selected user swipe including a
         settings: () => normalizeSkillSettings(), view: () => ({ selection: { issues: [], checks: [] } }),
         recent: () => ({ issues: [], reports: [] }), statistics: () => [],
     });
+    return { node, ui, current };
+}
+
+test('collapsed passive-check status follows the switch and chance in the current chat', t => {
+    const { node } = skillFixture(t);
+    const status = node('#ari-passive-summary-status');
+    const enabled = node('#ari-passive-enabled'), chance = node('#ari-passive-chance');
+    enabled.type = 'checkbox'; chance.type = 'number';
+    assert.equal(status.textContent, '已关闭');
+    enabled.checked = true;
+    enabled.dispatchEvent(new Event('change'));
+    chance.valueAsNumber = 65;
+    chance.dispatchEvent(new Event('change'));
+    assert.equal(status.textContent, '已开启 · 65%');
+    assert.equal(status.dataset.enabled, 'true');
+    enabled.checked = false;
+    enabled.dispatchEvent(new Event('change'));
+    assert.equal(status.textContent, '已关闭');
+    assert.equal(status.dataset.enabled, 'false');
+});
+
+test('skill notes and passive results follow the selected user swipe including an empty one', t => {
+    const { node, ui, current } = skillFixture(t);
     for (const [swipe, name] of [[1, '选中回复'], [2, '上一轮'], [0, '原回复']]) {
         current.swipe_id = swipe;
         ui.refresh();

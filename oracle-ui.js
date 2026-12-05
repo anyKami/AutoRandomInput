@@ -4,6 +4,18 @@ import { ORACLE_FIELDS, ORACLE_SETTINGS_KEY, parseOracleReply, validateOracleDra
 import { previewConfigImport } from './config-transfer.js';
 import { mountOracleFields } from './oracle-forms.js';
 import { mountArcEditor } from './story-arc-editor.js';
+import { foldNarrative } from './narrative.js';
+import { renderMetadataPills, summarizeCommandMetadata } from './narrative-ui.js';
+
+function alignCommandSlots(rule) {
+    // d100 uses ranges and keeps its ordinary-die draft when switching back.
+    if (rule.diceSides === 100) return;
+    rule.commands = Array.from({ length: rule.diceSides }, (_, i) =>
+        typeof rule.commands[i] === 'string' ? rule.commands[i] : '');
+    if (Array.isArray(rule.commandMetadata)) {
+        rule.commandMetadata = Array.from({ length: rule.diceSides }, (_, i) => rule.commandMetadata[i] ?? null);
+    }
+}
 
 export function mountOracleUI(dialog, getContext, service, skillService, onApply) {
     const $ = s => dialog.querySelector(s);
@@ -18,7 +30,7 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         const el = document.createElement(tag); if (text !== undefined) el.textContent = text;
         if (className) el.className = className; return el;
     };
-    function input(parent, labelText, object, key, { choices, number = false, area = false, rerender = false } = {}) {
+    function input(parent, labelText, object, key, { choices, number = false, area = false, rerender = false, write } = {}) {
         const label = node('label', undefined, 'ari-oracle-field'); label.append(node('span', labelText));
         const el = node(choices ? 'select' : area ? 'textarea' : 'input');
         if (choices) el.append(...choices.map(([id, title]) => new Option(title, id)));
@@ -26,8 +38,10 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
         else if (area) el.rows = 3;
         el.value = typeof object[key] === 'object' ? '' : object[key] ?? '';
         el.addEventListener(choices ? 'change' : 'input', () => {
-            object[key] = choices ? choices.find(([id]) => String(id) === el.value)?.[0] : number
+            const next = choices ? choices.find(([id]) => String(id) === el.value)?.[0] : number
                 ? (el.value.trim() ? Number(el.value) : null) : el.value;
+            if (write) write(next);
+            else object[key] = next;
             formEdited(rerender);
         });
         label.append(el); parent.append(label); return el;
@@ -84,10 +98,22 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
     function renderPreview() {
         editor.replaceChildren(); summaries = [];
         if (!value || typeof value !== 'object' || Array.isArray(value)) { validate(); return; }
+        const ctx = getContext();
+        let threads;
+        const getThreads = () => threads ??= foldNarrative(ctx.chat ?? []).threads;
+        function appendBadges(parent, metadata, persistentAllowed = false) {
+            const tags = summarizeCommandMetadata(metadata, { detailed: true, persistentAllowed, getThreads });
+            if (!tags.length) return;
+            const badges = node('div', undefined, 'ari-meta-badges');
+            badges.setAttribute('role', 'group');
+            badges.setAttribute('aria-label', '指令元数据摘要');
+            renderMetadataPills(badges, tags);
+            parent.append(badges);
+        }
         try {
             if ($('#ari-oracle-target').value === 'arc') {
                 if (value.arc && typeof value.arc === 'object' && !Array.isArray(value.arc)) {
-                    mountArcEditor(editor, value.arc, getContext().extensionSettings[SETTINGS_KEY].groups, formEdited);
+                    mountArcEditor(editor, value.arc, ctx.extensionSettings[SETTINGS_KEY].groups, formEdited, ctx);
                 }
                 validate();
                 return;
@@ -102,9 +128,14 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                     if (rule.ranges === undefined) rule.ranges = [];
                     if (!Array.isArray(rule.commands) || !Array.isArray(rule.ranges)) throw new Error('命令与范围须为数组。');
                     if (rule.commands.length > 20) throw new Error('请在草稿 JSON 中修正普通骰子指令行数。');
-                    const box = node('fieldset'); box.append(node('legend', `骰子指令 ${ri + 1}`)); card.append(box);
+                    const box = node('fieldset'), legend = node('legend', `骰子指令 ${ri + 1}`);
+                    if (rule.drawMode === 'deck') legend.append(node('span', '牌库模式', 'ari-meta-pill ari-deck-badge'));
+                    box.append(legend); card.append(box);
                     input(box, '指令名称', rule, 'name');
-                    input(box, '骰型', rule, 'diceSides', { choices: DICE_SIDES.map(n => [n, `d${n}`]), rerender: true });
+                    input(box, '骰型', rule, 'diceSides', {
+                        choices: DICE_SIDES.map(n => [n, `d${n}`]), rerender: true,
+                        write(sides) { rule.diceSides = sides; alignCommandSlots(rule); },
+                    });
                     if (rule.enabled === undefined) rule.enabled = true;
                     input(box, '状态', rule, 'enabled', { choices: [[true, '启用'], [false, '暂停']] });
                     if (rule.diceSides === 100) {
@@ -115,10 +146,16 @@ export function mountOracleUI(dialog, getContext, service, skillService, onApply
                             const line = node('div', undefined, 'ari-oracle-range'); box.append(line);
                             input(line, `范围 ${i + 1}`, row, 'range'); input(line, '指令内容', row, 'command', { area: true });
                             action(line, '删除范围', () => rule.ranges.splice(i, 1));
+                            appendBadges(line, row.metadata);
                         }
                         action(box, '＋ 添加范围', () => rule.ranges.push({ range: '', command: '' }));
                     } else {
-                        for (let i = 0; i < (DICE_SIDES.includes(rule.diceSides) ? rule.diceSides : 0); i++) input(box, `骰点 ${i + 1}`, rule.commands, i, { area: true });
+                        for (let i = 0; i < (DICE_SIDES.includes(rule.diceSides) ? rule.diceSides : 0); i++) {
+                            input(box, `骰点 ${i + 1}`, rule.commands, i, { area: true,
+                                write(command) { alignCommandSlots(rule); rule.commands[i] = command; },
+                            });
+                            appendBadges(box, rule.commandMetadata?.[i], rule.diceSides === 1);
+                        }
                     }
                     action(box, '删除这套指令', () => group.rules.splice(ri, 1));
                 }

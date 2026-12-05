@@ -159,6 +159,9 @@ export function mountSkillUI(dialog, getContext, service) {
         const config = syncSkillBudget(store() ?? state.config);
         renderGroups();
         $('#ari-skills-enabled').checked = config.enabled;
+        const passiveStatus = $('#ari-passive-summary-status');
+        passiveStatus.textContent = config.passiveEnabled ? `已开启 · ${config.passiveChance}%` : '已关闭';
+        passiveStatus.dataset.enabled = String(config.passiveEnabled);
         $('#ari-skills-difficulty').value = config.difficulty;
         $('#ari-skills-criticals').checked = config.criticalEnabled;
         const dcOffset = skillDcOffset(config.diceSides, config.difficulty);

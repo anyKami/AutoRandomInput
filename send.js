@@ -25,17 +25,17 @@ export async function installSendHooks(getContext, onChange, getInput = () => do
         input.dispatchEvent(new Event('input', { bubbles: true }));
     };
     const makeRecord = (current, beforeId) => {
-        let settings = effectiveRandomSettings(current, beforeId);
         const config = narrativeConfig(current);
         const skillContext = skills?.prepareTurn(beforeId) ?? {};
+        let data;
+        if (config.enabled && beforeId > 0) {
+            try { data = mvuApi()?.getMvuData({ type: 'message', message_id: beforeId - 1 }); } catch { /* MVU unavailable */ }
+            refreshNarrativeScene(current, config, data);
+        }
+        const settings = effectiveRandomSettings(current, beforeId);
         let record;
         if (config.enabled) {
-            let data;
-            try { if (beforeId > 0) data = mvuApi()?.getMvuData({ type: 'message', message_id: beforeId - 1 }); } catch { /* MVU unavailable */ }
             const ready = !!data?.stat_data;
-            const revision = config.sceneRevision;
-            refreshNarrativeScene(current, config, data);
-            if (revision !== config.sceneRevision) settings = effectiveRandomSettings(current, beforeId);
             const state = { ...foldNarrative(current.chat, beforeId, { legacyReport: skills?.legacyReport, arcConfig: config }), ready, stat: data?.stat_data };
             const applicable = settings.enabled ? config : { ...config, longGroupId: null, sceneGroupId: null };
             record = prepareNarrativeTurn(settings, applicable, { ...state, ...skillContext });

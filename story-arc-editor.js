@@ -1,10 +1,67 @@
+import { populateGroupSelect } from './oracle-auto-state.js';
 import { newSkillId } from './skills.js';
 
 const topics = {daily:'日常',relationship:'关系',clue:'线索',opportunity:'机会',obstacle:'阻碍',conflict:'冲突',callback:'回访',atmosphere:'氛围'};
 const element = (tag, text) => { const node = document.createElement(tag); if (text != null) node.textContent = text; return node; };
 
+const topicStates = {
+    neutral: { label: '平常', prefix: '', next: 'prefer' },
+    prefer: { label: '推荐', prefix: '✦ ', next: 'reduce', key: 'preferTopics' },
+    reduce: { label: '压低', prefix: '✕ ', next: 'neutral', key: 'reduceTopics' },
+};
+
+function mountBeatTopics(box, beat, number, onChange) {
+    const section = element('div');
+    section.className = 'ari-arc-topics';
+    const heading = element('div');
+    heading.className = 'ari-arc-topics-heading';
+    heading.append(element('strong', '主题倾向'), element('small', '点击切换：平常 → ✦ 推荐 → ✕ 压低'));
+    const chips = element('div');
+    chips.className = 'ari-topic-chips';
+    chips.setAttribute('role', 'group');
+    chips.setAttribute('aria-label', '第 ' + number + ' 幕主题倾向');
+    section.append(heading, chips);
+    box.append(section);
+
+    for (const [topic, name] of Object.entries(topics)) {
+        const chip = element('button');
+        chip.type = 'button';
+        chip.className = 'ari-topic-chip';
+        chip.dataset.topic = topic;
+        function show(state) {
+            chip.dataset.state = state;
+            chip.textContent = topicStates[state].prefix + name;
+            chip.setAttribute('aria-label', name + '主题：' + topicStates[state].label + '，点击切换');
+        }
+        let initial = 'neutral';
+        if (Array.isArray(beat.preferTopics) && beat.preferTopics.includes(topic)) initial = 'prefer';
+        else if (Array.isArray(beat.reduceTopics) && beat.reduceTopics.includes(topic)) initial = 'reduce';
+        show(initial);
+        chip.addEventListener('click', () => {
+            const next = topicStates[chip.dataset.state].next;
+            for (const key of ['preferTopics', 'reduceTopics']) {
+                beat[key] = Array.isArray(beat[key]) ? beat[key].filter(item => item !== topic) : [];
+            }
+            if (topicStates[next].key) beat[topicStates[next].key].push(topic);
+            show(next);
+            onChange();
+        });
+        chips.append(chip);
+    }
+}
+
+export function createArcDraft(savedArc) {
+    const value = structuredClone(savedArc);
+    const source = JSON.stringify(savedArc);
+    // Topic lists encode membership; toggling a chip back can change their order.
+    const compare = arc => JSON.stringify(arc, (key, item) =>
+        (key === 'preferTopics' || key === 'reduceTopics') && Array.isArray(item) ? [...item].sort() : item);
+    const original = compare(savedArc);
+    return { value, source, get isDirty() { return compare(value) !== original; } };
+}
+
 // Both editors mutate a private draft. Applying to the chat always validates it first.
-export function mountArcEditor(parent, arc, groups, onChange) {
+export function mountArcEditor(parent, arc, groups, onChange, ctx) {
     const redraw = () => {
         parent.replaceChildren();
         function field(box, name, control) {
@@ -40,23 +97,14 @@ export function mountArcEditor(parent, arc, groups, onChange) {
             const grid = element('div'); grid.className = 'ari-arc-grid'; box.append(grid);
             edit(grid,'建议轮数',beat,'suggestedTurns','number',1,50);
             edit(grid,'最低张力',beat,'tensionMin','number',0,100); edit(grid,'最高张力',beat,'tensionMax','number',0,100);
-            const scene = element('select'); scene.append(new Option('沿用聊天场景组',''));
-            for (const g of groups) scene.append(new Option(g.name,g.id));
-            if (beat.sceneGroupId && !groups.some(g => g.id === beat.sceneGroupId))
-                scene.append(new Option('无效绑定（沿用聊天场景组）',beat.sceneGroupId));
-            scene.value = beat.sceneGroupId ?? ''; field(grid,'本幕场景组',scene);
+            const scene = element('select');
+            populateGroupSelect(scene, groups, {
+                ctx, leading: [['沿用聊天场景组', '']], selected: beat.sceneGroupId,
+                missingLabel: '无效绑定（沿用聊天场景组）',
+            });
+            field(grid,'本幕场景组',scene);
             scene.addEventListener('change', () => { beat.sceneGroupId = scene.value || null; onChange(); });
-            for (const [topic,name] of Object.entries(topics)) {
-                const select = element('select');
-                select.append(new Option('平常',''), new Option('推荐','preferTopics'), new Option('压低','reduceTopics'));
-                select.value = ['preferTopics','reduceTopics'].find(k => Array.isArray(beat[k]) && beat[k].includes(topic)) ?? '';
-                select.addEventListener('change', () => {
-                    for (const key of ['preferTopics','reduceTopics']) beat[key] = Array.isArray(beat[key]) ? beat[key].filter(t => t !== topic) : [];
-                    if (select.value) beat[select.value].push(topic);
-                    onChange();
-                });
-                field(grid, name + '主题', select);
-            }
+            mountBeatTopics(box, beat, i + 1, onChange);
             action(box,'删除此幕',arc.beats.length <= 1,() => arc.beats.splice(i,1));
         });
         action(parent,'＋ 添加幕次',false,() => arc.beats.push({

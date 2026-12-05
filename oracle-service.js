@@ -1,4 +1,5 @@
 import { SETTINGS_KEY } from './core.js';
+import { selectedExtra } from './draw-state.js';
 import { SKILL_GROUPS_KEY, loadSkillGroup } from './skill-groups.js';
 import { SKILL_SETTINGS_KEY, newSkillId, normalizeSkillSettings } from './skills.js';
 import { importConfigBundle } from './config-transfer.js';
@@ -53,7 +54,7 @@ export async function collectOracleContext(api, ctx, options, host = globalThis)
     if (options.includeCard) await read('角色卡及人设', 'buildCardSection', [ctx], 16000);
     if (options.includeTranscript) {
         const context = { ...ctx, chat: ctx.chat.map(message => {
-            const block = message.extra?.[SETTINGS_KEY]?.block;
+            const block = selectedExtra(message)?.[SETTINGS_KEY]?.block;
             return { ...message, mes: block && message.mes?.includes(block) ? message.mes.replace(block, '') : message.mes };
         }) };
         await read('近期对话', 'buildTranscript', [context, { keepMechanism: false }], options.transcriptLimit, true);

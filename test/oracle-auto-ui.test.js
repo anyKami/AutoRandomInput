@@ -2,18 +2,25 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DICE_SIDES, SETTINGS_KEY } from '../core.js';
-import { AUTO_ORACLE_KEY, autoOracleState } from '../oracle-auto-state.js';
+import { AUTO_ORACLE_KEY, autoOracleState, isAutoDedicatedGroup } from '../oracle-auto-state.js';
+import { NARRATIVE_KEY } from '../narrative.js';
 import { mountAutoOracleUI } from '../oracle-auto-ui.js';
 
-function fixture({ chat = [{}] } = {}) {
+function fixture({ chat = [{}], hasMasterCallback = true } = {}) {
     globalThis.Option ??= class { constructor(text, value) { Object.assign(this, { text, value }); } };
     class Element extends EventTarget {
-        replaceChildren(...options) { this.options = options; }
+        children = [];
+        replaceChildren(...children) { this.children = children; }
+        get options() { return this.children.flatMap(child => child instanceof Element ? child.options : [child]); }
         _value = ''; checked = false; hidden = false; disabled = false; dataset = {};
         get value() { return this._value; }
-        set value(value) { this._value = String(value); }
+        set value(value) {
+            const text = String(value);
+            this._value = !this.children.length || this.options.some(option => option.value === text) ? text : '';
+        }
         textContent = ''; open = false;
         focus() {}
+        scrollIntoView(options) { this.scrolled = options; }
         showModal() { this.open = true; }
         close() { this.open = false; }
         reportValidity() {
@@ -22,6 +29,7 @@ function fixture({ chat = [{}] } = {}) {
         }
         min = 1; max = Infinity;
     }
+    globalThis.document = { createElement: () => new Element() };
     const nodes = new Map();
     const node = id => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); };
     node('rule-count').max = 10;
@@ -46,7 +54,10 @@ function fixture({ chat = [{}] } = {}) {
         },
         regenerate() { calls.push(['regenerate']); },
     };
-    ui = mountAutoOracleUI(dialog, () => ctx, controller);
+    ui = mountAutoOracleUI(dialog, () => ctx, controller, hasMasterCallback ? enabled => {
+        calls.push(['master', enabled]);
+        ctx.extensionSettings[SETTINGS_KEY].enabled = enabled;
+    } : undefined);
     const fire = (id, type) => node(id).dispatchEvent(new Event(type, { cancelable: true }));
     const enable = () => { node('enabled').checked = true; fire('enabled', 'change'); };
     return { node, fire, enable, ctx, calls, controller, dialog, ui };
@@ -102,19 +113,105 @@ test('invalid interval, count, rules and deck threshold prevent starting or invo
     assert.match(h.node('result').textContent, /骰子面数/);
     h.node('command-count').value = '4'; h.node('rule-count').value = '11'; h.enable();
     assert.match(h.node('result').textContent, /骰子数量/);
-    h.node('rule-count').value = '2'; h.node('deck-threshold').value = '4';
-    h.node('trigger-mode').value = 'deck'; h.fire('trigger-mode', 'change'); h.enable();
+    assert.equal(h.node('rule-count').value, '3');
+    assert.equal(h.node('command-count').value, '10');
+    h.node('deck-threshold').value = '-1';
+    h.node('trigger-mode').value = 'deck'; h.fire('trigger-mode', 'change');
     assert.match(h.node('result').textContent, /阈值/);
+    assert.deepEqual(h.node('result').scrolled, { block: 'nearest' });
+    assert.equal(h.node('deck-threshold').value, '0');
+    assert.equal(h.node('draw-mode').value, 'dice');
+    assert.equal(h.node('trigger-mode').value, 'floor');
+    assert.equal(h.node('deck-options').hidden, true);
+    assert.equal(h.node('floor-options').hidden, false);
+    assert.equal(h.node('draw-mode').disabled, false);
+    assert.deepEqual(h.calls, []);
+    h.node('trigger-mode').value = 'deck'; h.fire('trigger-mode', 'change');
     assert.equal(h.node('draw-mode').value, 'deck');
     assert.equal(h.node('deck-options').hidden, false);
     assert.equal(h.node('floor-options').hidden, true);
     assert.equal(h.node('draw-mode').disabled, true);
-    assert.deepEqual(h.calls, []);
-    h.node('deck-threshold').value = '0'; h.fire('regenerate', 'click');
-    assert.deepEqual(h.calls.map(([name]) => name), ['update', 'regenerate']);
+    h.fire('regenerate', 'click');
+    assert.deepEqual(h.calls.map(([name]) => name), ['update', 'update', 'regenerate']);
     assert.equal(h.calls[0][1].drawMode, 'deck');
     assert.equal(h.node('enabled').checked, false);
     h.controller.pending = true; h.ui.refresh(); assert.equal(h.node('regenerate').disabled, true);
+});
+
+test('inline master enable turns on the global switch and removes the reminder', () => {
+    const h = fixture();
+    h.ctx.extensionSettings[SETTINGS_KEY].enabled = false;
+    h.ui.refresh();
+    assert.equal(h.node('master-note').hidden, false);
+    h.fire('enable-master', 'click');
+    assert.deepEqual(h.calls, [['master', true]]);
+    assert.equal(h.node('master-note').hidden, true);
+    assert.equal(h.controller.state().enabled, false);
+});
+
+test('inline master enable tolerates a host without the optional callback', () => {
+    const h = fixture({ hasMasterCallback: false });
+    h.ctx.extensionSettings[SETTINGS_KEY].enabled = false;
+    h.ui.refresh();
+    h.fire('enable-master', 'click');
+    assert.equal(h.node('master-note').hidden, false);
+    assert.deepEqual(h.calls, []);
+});
+
+test('lowering die size or command count clamps dependent fields and saves once per change', () => {
+    const h = fixture();
+    const change = (field, value) => { h.node(field).value = value; h.fire(field, 'change'); };
+    change('trigger-mode', 'deck');
+    change('deck-threshold', '9');
+    change('dice-sides', '6');
+    assert.equal(h.calls.length, 3);
+    assert.equal(h.controller.state().diceSides, 6);
+    assert.equal(h.controller.state().commandCount, 6);
+    assert.equal(h.controller.state().deckThreshold, 5);
+    assert.equal(h.node('command-count').value, '6');
+    assert.equal(h.node('deck-threshold').value, '5');
+    assert.match(h.node('result').textContent, /条数.*6.*阈值.*5/);
+    assert.equal(h.node('result').dataset.error, 'false');
+    change('command-count', '1');
+    assert.equal(h.controller.state().commandCount, 1);
+    assert.equal(h.controller.state().deckThreshold, 0);
+    assert.match(h.node('result').textContent, /阈值.*0/);
+    assert.equal(h.node('deck-threshold').value, '0');
+});
+
+for (const mode of ['deck', 'both']) test(`floor preserves the hidden threshold until switching to ${mode}`, () => {
+    const h = fixture();
+    const change = (field, value) => { h.node(field).value = value; h.fire(field, 'change'); };
+    change('trigger-mode', 'deck');
+    change('deck-threshold', '9');
+    change('trigger-mode', 'floor');
+    change('dice-sides', '6');
+    assert.equal(h.controller.state().commandCount, 6);
+    assert.equal(h.controller.state().deckThreshold, 9);
+    assert.doesNotMatch(h.node('result').textContent, /阈值/);
+    change('command-count', '1');
+    assert.equal(h.node('deck-threshold').value, '9');
+    assert.doesNotMatch(h.node('result').textContent, /阈值/);
+    const previousCalls = h.calls.length;
+    change('trigger-mode', mode);
+    assert.equal(h.calls.length, previousCalls + 1);
+    assert.equal(h.controller.state().triggerMode, mode);
+    assert.equal(h.controller.state().deckThreshold, 0);
+    assert.equal(h.node('deck-threshold').disabled, false);
+    assert.equal(h.node('deck-threshold').value, '0');
+    assert.equal(h.node('result').dataset.error, 'false');
+    assert.match(h.node('result').textContent, /阈值.*0/);
+});
+
+test('a rejected form update restores saved group selections as well as numeric controls', () => {
+    const h = fixture();
+    h.controller.update = () => { throw new Error('保存校验失败'); };
+    h.node('replace-target').value = 'manual';
+    h.fire('replace-target', 'change');
+    assert.equal(h.node('replace-target').value, '');
+    assert.equal(h.controller.state().replaceTargetId, null);
+    assert.equal(h.node('result').textContent, '保存校验失败');
+    assert.deepEqual(h.node('result').scrolled, { block: 'nearest' });
 });
 
 test('replacement and append destinations are explicit, chat-local form choices', () => {
@@ -131,4 +228,49 @@ test('replacement and append destinations are explicit, chat-local form choices'
     h.ctx.chatMetadata = {}; h.ui.refresh();
     assert.equal(h.node('replace-target').value, '');
     assert.equal(h.node('append-target').value, '');
+});
+
+test('both target selectors keep leading choices, ordered categories, missing targets and selected values', () => {
+    const h = fixture();
+    const groups = h.ctx.extensionSettings[SETTINGS_KEY].groups;
+    const replace = h.node('replace-target'), append = h.node('append-target');
+    assert.deepEqual(replace.options.map(option => option.value), ['', 'manual']);
+    assert.equal(replace.children.length, 2);
+    const tagged = { id: 'tagged', name: '改名后的群组', autoGenerated: true };
+    groups.push(tagged, { id: 'hand', name: '手写二' }, { id: 'legacy', name: '神谕自动 · 历史' },
+        { id: 'owned', name: '聊天专属' });
+    h.ctx.chatMetadata[AUTO_ORACLE_KEY] = { ownedGroupId: 'owned', replaceTargetId: 'tagged', appendTargetId: 'gone' };
+    h.ui.refresh();
+    for (const select of [replace, append]) {
+        assert.equal(select.children[0].value, '');
+        assert.deepEqual(select.children.slice(1, 3).map(section => section.label), ['手动配置组', '聊天自动专用组']);
+        assert.deepEqual(select.children[1].options.map(option => option.value), ['manual', 'hand']);
+        assert.deepEqual(select.children[2].options.map(option => option.value), ['tagged', 'legacy', 'owned']);
+    }
+    assert.equal(replace.value, 'tagged');
+    assert.equal(append.value, 'gone');
+    assert.equal(append.children.at(-1).text, '原目标已删除，请重新选择');
+    tagged.autoGenerated = false;
+    delete h.ctx.chatMetadata[AUTO_ORACLE_KEY].ownedGroupId;
+    h.ui.refresh();
+    assert.deepEqual(replace.children[1].options.map(option => option.value), ['manual', 'tagged', 'hand', 'owned']);
+    groups.splice(0, groups.length, { id: 'legacy', name: '神谕自动 · 历史' });
+    h.ui.refresh();
+    assert.deepEqual(replace.children.map(option => option.value), ['', 'legacy', 'tagged']);
+});
+
+test('legacy group IDs distinguish the dedicated group from externally targeted handwritten groups', () => {
+    const group = { id: 'target', name: '海港' };
+    const ctx = { chatMetadata: { [AUTO_ORACLE_KEY]: { groupId: group.id } } };
+    assert.equal(isAutoDedicatedGroup(group, ctx), true);
+    for (const field of ['replaceTargetId', 'appliedReplacementId', 'appendTargetId', 'appendGroupId']) {
+        ctx.chatMetadata[AUTO_ORACLE_KEY] = { groupId: group.id, [field]: group.id };
+        assert.equal(isAutoDedicatedGroup(group, ctx), false);
+    }
+    ctx.chatMetadata[AUTO_ORACLE_KEY] = { groupId: group.id };
+    ctx.chatMetadata[NARRATIVE_KEY] = { sceneGroupId: group.id };
+    assert.equal(isAutoDedicatedGroup(group, ctx), false);
+    ctx.chatMetadata[AUTO_ORACLE_KEY].ownedGroupId = group.id;
+    assert.equal(isAutoDedicatedGroup(group, ctx), true);
+    assert.equal(isAutoDedicatedGroup(null), false);
 });

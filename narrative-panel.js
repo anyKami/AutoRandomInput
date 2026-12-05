@@ -1,11 +1,11 @@
 import { SETTINGS_KEY, NARRATIVE_TOPICS } from './core.js';
 import { selectedExtra } from './draw-state.js';
-import { foldNarrative, hasThreadCapacity, narrativeConfig, narrativeId, NARRATIVE_KEY, readStatPath, saveNarrativeConfig, validateNarrativeReport } from './narrative.js';
-import { autoOracleState, effectiveRandomSettings } from './oracle-auto-state.js';
+import { foldNarrative, hasNarrativeSceneChanged, hasThreadCapacity, narrativeConfig, narrativeId, NARRATIVE_KEY, readStatPath, saveNarrativeConfig, validateNarrativeReport } from './narrative.js';
+import { autoOracleState, effectiveRandomSettings, populateGroupSelect } from './oracle-auto-state.js';
 
 import { buildAdventureChronicle } from './chronicle.js';
 import { createArcFromTemplate, setArcBeat, STORY_ARC_TEMPLATES, validateStoryArc, visibleArcEvents } from './story-arc.js';
-import { mountArcEditor } from './story-arc-editor.js';
+import { createArcDraft, mountArcEditor } from './story-arc-editor.js';
 
 const PHASES = {
     calm: ['平稳铺垫','日常、线索和关系略有优先。'],
@@ -19,7 +19,16 @@ const el = (tag, text, className) => { const node = document.createElement(tag);
 const button = (text, click, cls) => { const node = el('button', text, cls); node.type = 'button'; node.addEventListener('click', click); return node; };
 const card = (title, text) => { const node = el('section', null, 'ari-story-card'); node.append(el('h4', title)); if (text) node.append(el('p', text, 'ari-story-help')); return node; };
 const details = (title, key, open) => { const node = el('details', null, 'ari-story-details'); node.dataset.storyDetails = key; node.open = !!open; node.append(el('summary', title)); return node; };
-const named = (name, control, help) => { const wrapper = el('label', null, 'ari-story-field'); wrapper.append(el('span', name)); if (help) wrapper.append(el('small', help)); control.setAttribute('aria-label', name); wrapper.append(control); return wrapper; };
+const named = (name, control, help) => { const wrapper = el('label', null, control.type === 'checkbox' ? 'ari-story-field ari-story-check' : 'ari-story-field'); wrapper.append(el('span', name)); if (help) wrapper.append(el('small', help)); control.setAttribute('aria-label', name); wrapper.append(control); return wrapper; };
+
+function autoTriggerSummary(auto) {
+    if (!auto.enabled) return '自动生成：已关闭';
+    const triggers = [];
+    if (auto.triggerMode !== 'deck') triggers.push(`每 ${auto.interval} 条 AI 回复自动生成一次`);
+    if (auto.triggerMode !== 'floor') triggers.push(`自动牌库剩余 ≤ ${auto.deckThreshold} 张时自动补货`);
+    if (auto.triggerOnSceneChange) triggers.push('换场时自动唤醒');
+    return '自动生成：已开启，' + triggers.join('；');
+}
 
 function renderChronicle(panel, ctx, choices, legacyReport) {
     const title = ctx.chatId || ctx.name2 || '当前聊天';
@@ -86,17 +95,21 @@ export function visibleTurnReports(chat, turnIndex) {
 
 export function mountNarrativePanel(dialog, getContext, onChange = () => {}, options = {}) {
     const panel = dialog.querySelector('#ari-narrative-panel');
-    let journalOptions = {}, arcDraft, arcSource, templateId = 'three_act';
+    let journalOptions = {}, arcDraft, confirmArcExit = false, templateId = 'three_act';
     let view = 'home', chatIdentity, chatKey, expanded = {}, pending = false, pointerInteraction = false, correctionDrafts = new Map(), scrollByView = { home: 0, settings: 0 };
+    const editingControlFocused = () => {
+        const active = document.activeElement;
+        return panel.contains(active) && (/^(INPUT|TEXTAREA|SELECT)$/.test(active?.tagName) || active?.className === 'ari-topic-chip');
+    };
     const snapshotOpen = () => { panel.querySelectorAll('[data-story-details]').forEach(node => { expanded[node.dataset.storyDetails] = node.open; }); };
-    const changeView = next => { scrollByView[view] = panel.scrollTop; snapshotOpen(); view = next; refresh({ force:true, restoreView:true }); };
+    const changeView = next => { confirmArcExit = false; scrollByView[view] = panel.scrollTop; snapshotOpen(); view = next; refresh({ force:true, restoreView:true }); };
     const refresh = ({ force = false, restoreView = false } = {}) => {
         const ctx = getContext();
         const key = JSON.stringify([ctx.groupId != null ? null : ctx.characterId, ctx.groupId, ctx.chatId]);
         const changedChat = ctx.chatMetadata !== chatIdentity || key !== chatKey;
-        if (changedChat) { arcDraft = undefined; arcSource = undefined; templateId = 'three_act'; }
+        if (changedChat) { arcDraft = undefined; confirmArcExit = false; templateId = 'three_act'; }
         if (changedChat) { journalOptions = {}; chatIdentity = ctx.chatMetadata; chatKey = key; view = 'home'; expanded = {}; correctionDrafts = new Map(); scrollByView = { home:0, settings:0 }; force = true; }
-        if (!force && panel.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '')) { pending = true; return; }
+        if (!force && editingControlFocused()) { pending = true; return; }
         pending = false; if (!changedChat && !restoreView) snapshotOpen(); const scroll = changedChat ? 0 : restoreView ? scrollByView[view] : panel.scrollTop;
         const config = narrativeConfig(ctx), state = foldNarrative(ctx.chat, ctx.chat.length, { legacyReport: options.legacyReport, arcConfig: config }), store = ctx.extensionSettings[SETTINGS_KEY], auto = autoOracleState(ctx);
         let baseline = structuredClone(config);
@@ -112,29 +125,43 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                     }
                 } else latest[key] = structuredClone(config[key]);
             }
+            // A send can establish the old path's baseline while the field is focused.
+            if (config.scenePath !== baseline.scenePath) latest.sceneValue = null;
             latest.configVersion++; saveNarrativeConfig(ctx, latest); Object.assign(config, latest); baseline = structuredClone(latest); onChange();
         };
         const section = (title, description) => card(title, description);
         const data = id => store.groups.find(group => group.id === id);
         const mvu = options.mvuState?.() ?? { ready: false }, mvuReady = !!mvu.ready;
         const sceneValue = mvuReady && config.scenePath ? readStatPath(mvu.data?.stat_data, config.scenePath) : undefined;
-        const sceneChanged = !!config.scenePath && sceneValue !== undefined && JSON.stringify(sceneValue) !== JSON.stringify(config.sceneValue);
+        const sceneChanged = hasNarrativeSceneChanged(config.sceneValue, sceneValue);
         panel.replaceChildren(); panel.classList.add('ari-story-panel');
         const header = el('div', null, 'ari-story-header'); header.append(el('h3', view === 'home' ? '剧情增强' : view === 'chronicle' ? '冒险大事记' : '剧情设置'));
-        header.append(button(view === 'home' ? '剧情设置' : '返回剧情', () => changeView(view === 'home' ? 'settings' : 'home'))); panel.append(header);
+        const back = button(view === 'home' ? '剧情设置' : '返回剧情', () => {
+            if (view === 'settings' && arcDraft?.isDirty) {
+                confirmArcExit = true;
+                refresh({force:true});
+                panel.querySelector?.('.ari-arc-exit-confirm button')?.focus();
+            } else changeView(view === 'home' ? 'settings' : 'home');
+        });
+        header.append(back); panel.append(header);
         if (view === 'chronicle') {
             renderChronicle(panel, ctx, journalOptions, options.legacyReport);
         } else if (view === 'home') {
             const status = section('运行状态');
             const scene = !config.sceneGroupId
                 ? (store.enabled && effectiveRandomSettings(ctx).autoNarrativeGroupId ? '自动专用组有效' : '未绑定')
-                : !data(config.sceneGroupId) ? '配置组已删除，暂停' : config.sceneGroupRevision !== config.sceneRevision ? '已过期，暂停' : config.scenePath && sceneValue === undefined ? '场景变量未就绪，状态待确认' : sceneChanged ? '场景已变化，发送时暂停' : '当前场景有效';
+                : !data(config.sceneGroupId) ? '配置组已删除，暂停' : config.sceneGroupRevision !== config.sceneRevision ? '已过期，暂停' : config.scenePath && sceneValue == null ? '场景变量未就绪，状态待确认' : sceneChanged ? '场景已变化，发送时暂停' : '当前场景有效';
             const toggles = el('div', null, 'ari-story-toggles');
             for (const [key, label] of [['enabled','启用剧情增强'],['threadsEnabled','记录故事后续']]) { const input = el('input'); input.type = 'checkbox'; input.checked = config[key]; input.addEventListener('change', () => { config[key] = input.checked; save(); refresh({force:true}); }); const field = el('label'); field.append(input, document.createTextNode(label)); toggles.append(field); }
             status.append(toggles);
             const statuses = el('div', null, 'ari-story-status');
             const recording = !config.enabled ? '剧情增强关闭，记录不运行' : !config.threadsEnabled ? '故事记录已关闭' : mvuReady ? '剧情记录可用' : '剧情记录等待 MVU';
-            for (const text of [`随机指令：${store.enabled ? '已开启' : '已关闭'}`, `场景：${scene}`, recording]) statuses.append(el('span', text, 'ari-story-badge'));
+            statuses.append(el('span', `随机指令：${store.enabled ? '已开启' : '已关闭'}`, 'ari-story-badge'));
+            if (!store.enabled && options.setMasterEnabled) statuses.append(button('立即开启', () => {
+                options.setMasterEnabled(true);
+                refresh({force:true});
+            }));
+            for (const text of [`场景：${scene}`, recording]) statuses.append(el('span', text, 'ari-story-badge'));
             status.append(statuses);
             status.append(button('\u{1F4DC} 导出冒险大事记', () => {
                 journalOptions.exportedAt = new Date().toLocaleString('zh-CN');
@@ -229,6 +256,12 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 for (const roll of record.rolls ?? []) { const result = uses.filter(use => use.candidateId === roll.candidateId), labels = [...new Set(result.map(use => use.status === 'adopted' ? 'AI 报告采用' : 'AI 报告未采用'))]; list.append(el('p', `${roll.ruleName || '未命名指令'} · d${roll.sides ?? '?'} = ${roll.result ?? '未投'} · ${REASONS[roll.reason] ?? '未记录筛选原因'}${roll.deckReshuffled ? ' · 已自动洗牌' : ''} · ${roll.command || '无指令'}${labels.length ? ` · ${labels.join('、')}` : ['selected','persistent'].includes(roll.reason) ? ' · 尚未确认' : ''}`)); } last.append(list);
             } panel.append(last);
         } else {
+            if (!config.enabled && (config.arcEnabled || config.pacingEnabled)) {
+                const notice = el('div', null, 'ari-story-notice');
+                notice.append(el('span','当前聊天的剧情增强尚未开启，剧作弧线与动态张力暂不会生效。'),
+                    button('开启剧情增强', () => { config.enabled = true; save(); refresh({force:true}); }));
+                panel.append(notice);
+            }
             const arcCard = section('剧作弧线');
             const toggle = el('input'); toggle.type = 'checkbox'; toggle.checked = config.arcEnabled;
             const startArc = () => {
@@ -237,7 +270,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             toggle.addEventListener('change', () => {
                 config.arcEnabled = toggle.checked;
                 if (config.arcEnabled && config.arc && !state.arcState && !visibleArcEvents(ctx.chat).some(e => e.arcId === config.arc.id)) startArc();
-                save();
+                save(); refresh({force:true});
             });
             const templates = el('select');
             for (const [id, arc] of Object.entries(STORY_ARC_TEMPLATES)) templates.append(new Option(arc.name,id));
@@ -247,32 +280,74 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                     config.arc = createArcFromTemplate(templateId); config.arcStartIndex = 0;
                     startArc(); save(); refresh({force:true});
                 }), button('✦ 神谕定制专属弧线',() => options.openArcOracle?.()));
+            if (!config.arc) { arcDraft = undefined; confirmArcExit = false; }
             if (config.arc) {
-                const source = JSON.stringify(config.arc);
-                if (source !== arcSource) { arcSource = source; arcDraft = structuredClone(config.arc); }
+                if (arcDraft?.source !== JSON.stringify(config.arc)) {
+                    arcDraft = createArcDraft(config.arc);
+                    confirmArcExit = false;
+                }
                 const editor = details('编辑「' + config.arc.name + '」的幕次','arc-editor',expanded['arc-editor']);
                 const fields = el('div'), message = el('p','','ari-story-error');
-                mountArcEditor(fields, arcDraft, store.groups, () => { message.textContent = ''; });
-                editor.append(fields, message, button('保存弧线修改', () => {
-                    try { config.arc = validateStoryArc(arcDraft); }
-                    catch (error) { message.textContent = error.message; return; }
-                    save(); refresh({force:true});
-                }));
+                const saveArc = (returnHome, errorBox) => {
+                    try { config.arc = validateStoryArc(arcDraft.value); }
+                    catch (error) { errorBox.textContent = error.message; editor.open = true; return; }
+                    save(); arcDraft = undefined;
+                    if (returnHome) changeView('home'); else refresh({force:true});
+                };
+                message.setAttribute('role','alert');
+                const actions = el('div', null, 'ari-story-actions');
+                const saveButton = button('保存弧线修改', () => saveArc(false, message));
+                const badge = el('span','有未保存修改','ari-story-badge ari-arc-dirty-badge');
+                badge.setAttribute('role','status');
+                let exitNotice;
+                const syncDirty = () => {
+                    const isDirty = arcDraft.isDirty;
+                    if (!isDirty && confirmArcExit) {
+                        confirmArcExit = false;
+                        if (exitNotice) exitNotice.hidden = true;
+                    }
+                    badge.hidden = !isDirty;
+                    saveButton.className = isDirty ? 'ari-arc-save is-dirty' : 'ari-arc-save';
+                };
+                const exitError = el('p', '', 'ari-story-error');
+                mountArcEditor(fields, arcDraft.value, store.groups, () => {
+                    message.textContent = ''; exitError.textContent = ''; syncDirty();
+                }, ctx);
+                syncDirty();
+                actions.append(saveButton, badge);
+                editor.append(fields, message, actions);
+                if (confirmArcExit) {
+                    exitNotice = el('div', null, 'ari-story-notice ari-arc-exit-confirm');
+                    const choices = el('div', null, 'ari-story-actions');
+                    const stay = button('继续编辑', () => {
+                        confirmArcExit = false; editor.open = true; refresh({force:true});
+                        panel.querySelector?.('[data-story-details="arc-editor"] summary')?.focus();
+                    });
+                    choices.append(button('保存并返回', () => saveArc(true, exitError)), button('放弃修改并返回', () => {
+                        arcDraft = undefined; changeView('home');
+                    }), stay);
+                    exitError.setAttribute('role','alert');
+                    exitNotice.append(el('span', '剧作弧线有未保存的修改，返回前要保存吗？'), choices, exitError);
+                    panel.append(exitNotice);
+                }
                 arcCard.append(editor);
             }
             panel.append(arcCard);
             const groups = section('随机指令来源', '从组库选择本聊天使用的指令。自动生成默认使用独立组，也可在自动生成设置中指定追加或替换的组。');
             for (const [key, title, help] of [['longGroupId','平时使用的随机指令','适合角色卡长期使用，切换场景后仍参与抽取。绑定不会改变随机指令页的选择。'],['sceneGroupId','当前场景追加的随机指令（可选）','与平时组共享每轮数量上限。本幕指定了有效组时优先使用该组，同一组每轮只抽一次。']]) {
                 const groupCard = el('div', null, 'ari-story-group'); groupCard.append(el('h4', title), el('p', help, 'ari-story-help'));
-                const select = el('select'); select.append(new Option(key === 'sceneGroupId' ? '不绑定' : '请选择','')); store.groups.forEach(group => select.append(new Option(group.name, group.id)));
-                if (config[key] && !data(config[key])) select.append(new Option('已删除的配置组（暂停）',config[key])); select.value = config[key] ?? '';
+                const select = el('select');
+                populateGroupSelect(select, store.groups, {
+                    ctx, leading: [[key === 'sceneGroupId' ? '不绑定' : '请选择', '']],
+                    selected: config[key], missingLabel: '已删除的配置组（暂停）',
+                });
                 select.addEventListener('change', () => {
                     config[key] = select.value || null;
                     if (key === 'sceneGroupId') config.sceneGroupRevision = config[key] ? config.sceneRevision : null;
                     save(); refresh({force:true});
                 });
                 const available = config[key] && data(config[key]);
-                const groupStatus = !config[key] ? '未绑定' : !available ? '配置组已删除，已停用' : key === 'sceneGroupId' && (config.sceneGroupRevision !== config.sceneRevision || sceneChanged) ? '已停用，当前场景不会抽取' : key === 'sceneGroupId' && config.scenePath && sceneValue === undefined ? '场景变量未就绪，状态待确认' : '可用';
+                const groupStatus = !config[key] ? '未绑定' : !available ? '配置组已删除，已停用' : key === 'sceneGroupId' && (config.sceneGroupRevision !== config.sceneRevision || sceneChanged) ? '已停用，当前场景不会抽取' : key === 'sceneGroupId' && config.scenePath && sceneValue == null ? '场景变量未就绪，状态待确认' : '可用';
                 const groupPicker = named('选择配置', select); select.setAttribute('aria-label', title);
                 groupCard.append(groupPicker, el('p', `当前选择：${available ? available.name : config[key] ? '配置组已删除' : '未绑定'}`, 'ari-story-group-name'), el('p', `状态：${groupStatus}`, 'ari-story-help'));
                 if (key === 'sceneGroupId' && available && (config.sceneGroupRevision !== config.sceneRevision || sceneChanged)) groupCard.append(button('重新启用本场景指令', () => { if (sceneChanged) { config.sceneValue = structuredClone(sceneValue); config.sceneRevision = narrativeId(); } config.sceneGroupRevision = config.sceneRevision; save(); refresh({force:true}); }));
@@ -281,7 +356,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             }
             groups.append(button('停用当前场景指令', () => { config.sceneRevision = narrativeId(); config.sceneValue = null; save(); refresh({force:true}); }), button('前往自动生成设置', () => options.openAutoSettings?.())); panel.append(groups);
             const pacing = el('input'); pacing.type = 'checkbox'; pacing.checked = config.pacingEnabled;
-            pacing.addEventListener('change', () => { config.pacingEnabled = pacing.checked; save(); });
+            pacing.addEventListener('change', () => { config.pacingEnabled = pacing.checked; save(); refresh({force:true}); });
             groups.append(named('启用动态张力曲线（自动调节高潮与喘息节奏）', pacing));
             const limits = section('剧情容量与筛选', '数量上限可留空表示不限，填 0 表示停止新增。指令预算由各组共享，固定要求另计。');
             for (const [key, label, help] of [
@@ -305,7 +380,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
                 limits.append(named(label,input,help));
             }
             for (const [key, label] of [['dedupeTopics','每轮同一主题只选一条'],['dedupeThreads','每轮同一故事线只选一条'],
-                ['showMechanics','允许正文写出骰点、DC、故事线状态和幕次术语']]) {
+                ['showMechanics','允许正文公开骰点、DC、故事线与幕次术语（当前聊天，与技能检定同步）']]) {
                 const input = el('input'); input.type = 'checkbox'; input.checked = config[key];
                 input.addEventListener('change', () => { config[key] = input.checked; save(); });
                 limits.append(named(label,input));
@@ -314,7 +389,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
             const prefs = section('生成指令时的内容要求', '例如：多一些日常互动，少一些冲突。下次手动或自动生成时生效，不会立即改变现有指令或概率。');
             const input = el('textarea'); input.rows = 4; input.placeholder = '例如：多一些日常互动，少一些冲突'; input.value = config.preferences; input.addEventListener('input', () => { config.preferences = input.value; save(); }); prefs.append(named('内容要求', input));
             const prefGrid = el('div', null, 'ari-story-topic-grid');
-            for (const topic of NARRATIVE_TOPICS.filter(t => t !== 'general')) { const select = el('select'); [['','默认'],['prefer','多一些'],['reduce','少一些']].forEach(([v,t]) => select.append(new Option(t,v))); select.value = config.topicPreferences[topic] ?? ''; select.addEventListener('change', () => { if (select.value) config.topicPreferences[topic] = select.value; else delete config.topicPreferences[topic]; save(); }); prefGrid.append(named(TOPICS[topic], select)); } prefs.append(prefGrid, el('p', `自动生成：${auto.enabled ? `已开启，每 ${auto.interval} 条 AI 回复一次` : '已关闭'}`, 'ari-story-help'), button('前往自动生成设置', () => options.openAutoSettings?.())); panel.append(prefs);
+            for (const topic of NARRATIVE_TOPICS.filter(t => t !== 'general')) { const select = el('select'); [['','默认'],['prefer','多一些'],['reduce','少一些']].forEach(([v,t]) => select.append(new Option(t,v))); select.value = config.topicPreferences[topic] ?? ''; select.addEventListener('change', () => { if (select.value) config.topicPreferences[topic] = select.value; else delete config.topicPreferences[topic]; save(); }); prefGrid.append(named(TOPICS[topic], select)); } prefs.append(prefGrid, el('p', autoTriggerSummary(auto), 'ari-story-help'), button('前往自动生成设置', () => options.openAutoSettings?.())); panel.append(prefs);
             const advanced = details('高级设置', 'advanced', expanded.advanced);
             const path = el('input'); path.value = config.scenePath; path.placeholder = '例如 stat_data.场景.位置'; path.addEventListener('input', () => { config.scenePath = path.value; config.sceneValue = null; save(); }); advanced.append(named('MVU 场景路径（可留空）', path, '根据角色卡变量变化自动停用旧场景指令；不了解可留空。'));
             advanced.append(el('p', auto.enabled && auto.triggerOnSceneChange
@@ -325,7 +400,7 @@ export function mountNarrativePanel(dialog, getContext, onChange = () => {}, opt
         panel.scrollTop = scroll;
     };
     const flushPending = () => {
-        if (pending && !pointerInteraction && (!panel.contains(document.activeElement) || !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? ''))) refresh();
+        if (pending && !pointerInteraction && !editingControlFocused()) refresh();
     };
     // A pointer click blurs an input before click fires. Do not replace the
     // target until its action has run, including non-focusable summaries.
